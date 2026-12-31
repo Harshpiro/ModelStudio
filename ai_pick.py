@@ -246,37 +246,41 @@ class RateLimiter:
         )
 
     def estimate_wait(self, est_tokens: int) -> float:
-        now = time.monotonic()
-        self._prune(now)
-        used_tokens = sum(t for _, t in self.window)
-        used_reqs = len(self.window)
-        if used_reqs < self.safe_rpm and used_tokens + est_tokens <= self.safe_tpm:
-            return 0.0
-        # Find earliest time when enough old entries expire
-        need_free = (used_tokens + est_tokens) - self.safe_tpm
-        freed = 0
-        wait = 0.0
-        for ts, tok in self.window:
-            freed += tok
-            wait = max(wait, (ts + 62.0) - now)
-            used_reqs -= 1
-            if used_reqs < self.safe_rpm and freed >= need_free:
-                break
-        return max(1.0, wait)
+        with self._lock:
+            now = time.monotonic()
+            self._prune(now)
+            used_tokens = sum(t for _, t in self.window)
+            used_reqs = len(self.window)
+            if used_reqs < self.safe_rpm and used_tokens + est_tokens <= self.safe_tpm:
+                return 0.0
+            # Find earliest time when enough old entries expire
+            need_free = (used_tokens + est_tokens) - self.safe_tpm
+            freed = 0
+            wait = 0.0
+            for ts, tok in self.window:
+                freed += tok
+                wait = max(wait, (ts + 62.0) - now)
+                used_reqs -= 1
+                if used_reqs < self.safe_rpm and freed >= need_free:
+                    break
+            return max(1.0, wait)
 
     def wait_for_slot(
         self,
         est_tokens: int,
         on_wait: Callable[[float, str], None] | None = None,
     ) -> None:
-        if self.daily_requests >= self.limit_rpd:
+        with self._lock:
+            daily_reqs = self.daily_requests
+            daily_toks = self.daily_tokens
+        if daily_reqs >= self.limit_rpd:
             raise RateLimitDailyError(
-                f"Daily request limit reached ({self.daily_requests}/{self.limit_rpd} RPD) for {self.model}. "
+                f"Daily request limit reached ({daily_reqs}/{self.limit_rpd} RPD) for {self.model}. "
                 "Switch to the other provider in the sidebar and click Resume remaining work."
             )
-        if self.daily_tokens + est_tokens > self.limit_tpd:
+        if daily_toks + est_tokens > self.limit_tpd:
             raise RateLimitDailyError(
-                f"Daily token limit nearly reached ({self.daily_tokens:,}/{self.limit_tpd:,} TPD) for {self.model}. "
+                f"Daily token limit nearly reached ({daily_toks:,}/{self.limit_tpd:,} TPD) for {self.model}. "
                 "Switch to the other provider in the sidebar and click Resume remaining work."
             )
         wait = self.estimate_wait(est_tokens)
@@ -294,10 +298,19 @@ class RateLimiter:
             self._persist()
 
 
-def auto_chunk_plan(duration_sec: float, provider: str = "groq") -> dict:
+SAMPLING_PROFILES = {
+    "fast": {"label": "Fast (fewer API calls)", "fps_mult": 0.65, "min_diff": 2.5},
+    "balanced": {"label": "Balanced (default)", "fps_mult": 1.0, "min_diff": 1.5},
+    "thorough": {"label": "Thorough (more poses)", "fps_mult": 1.35, "min_diff": 1.0},
+}
+
+
+def auto_chunk_plan(duration_sec: float, provider: str = "groq", profile: str = "balanced") -> dict:
     """Automatically choose sampling FPS and contact-sheet grid size for the active provider."""
     d = max(1.0, float(duration_sec))
     is_gemini = str(provider).startswith("gemini")
+    prof_key = profile if profile in SAMPLING_PROFILES else "balanced"
+    prof = SAMPLING_PROFILES[prof_key]
 
     if is_gemini:
         # Gemini free tier has a VERY LOW RPD (~20 req/day) but VERY HIGH TPM:
@@ -319,10 +332,13 @@ def auto_chunk_plan(duration_sec: float, provider: str = "groq") -> dict:
         else:
             sample_fps, chunk_size, cols, review_batch = max(0.3, 240.0 / d), 16, 4, 4
 
+    sample_fps = max(0.2, sample_fps * prof["fps_mult"])
     est_frames = max(1, int(round(d * sample_fps)))
     est_p1_calls = max(1, (est_frames + chunk_size - 1) // chunk_size)
     return {
         "provider": provider,
+        "profile": prof_key,
+        "min_diff": prof["min_diff"],
         "duration_sec": round(d, 1),
         "sample_fps": round(sample_fps, 2),
         "chunk_size": chunk_size,
@@ -683,8 +699,9 @@ def _sample_ids_ffmpeg(video: Path, sample_fps: float, fps: float, min_diff: flo
 
 def sample_frame_ids(
     video: Path,
-    min_diff: float = 1.5,
+    min_diff: float | None = None,
     provider: str = "groq",
+    profile: str = "balanced",
 ) -> tuple[list[int], float, int, dict]:
     """Inspect video duration, pick the automatic chunk plan, and keep sharp open-eyed frames."""
     cap = cv2.VideoCapture(str(video))
@@ -694,10 +711,11 @@ def sample_frame_ids(
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     cap.release()
     duration = (total / fps) if (fps > 0 and total > 0) else 30.0
-    plan = auto_chunk_plan(duration, provider=provider)
+    plan = auto_chunk_plan(duration, provider=provider, profile=profile)
+    eff_min_diff = float(plan["min_diff"] if min_diff is None else min_diff)
 
     # Try ultra-fast FFmpeg path first
-    ff_ids = _sample_ids_ffmpeg(video, plan["sample_fps"], fps, min_diff)
+    ff_ids = _sample_ids_ffmpeg(video, plan["sample_fps"], fps, eff_min_diff)
     if ff_ids is not None:
         return ff_ids, fps, total, plan
 
@@ -787,9 +805,10 @@ def run(
     client,
     out_dir: str | Path | None = None,
     limiter: RateLimiter | None = None,
-    min_diff: float = 1.5,
+    min_diff: float | None = None,
     resume: bool = True,
     on_progress: Callable[[float, str], None] | None = None,
+    profile: str = "balanced",
 ) -> tuple[list[dict], Path]:
     """Automatically chunk a video for qwen/qwen3.8-27b limits, save & rank after every chunk."""
     video_path = Path(video)
@@ -818,7 +837,7 @@ def run(
     active_provider = "gemini" if isinstance(client, GeminiClient) else "groq"
     notify(current_frac, f"Step 1 of 3 · Scanning video {video_path.name}...")
     candidate_ids, fps, total_frames, plan = sample_frame_ids(
-        video_path, min_diff=min_diff, provider=active_provider
+        video_path, min_diff=min_diff, provider=active_provider, profile=profile
     )
     chunk_size = plan["chunk_size"]
     sheet_cols = plan["sheet_cols"]

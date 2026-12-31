@@ -176,6 +176,10 @@ def meta():
             {"id": k, "label": v["label"]}
             for k, v in ai_pick.PROVIDERS.items()
         ],
+        "sampling_profiles": [
+            {"id": k, "label": v["label"]}
+            for k, v in ai_pick.SAMPLING_PROFILES.items()
+        ],
         "feedback_summary": feedback.build_summary(),
     }
 
@@ -416,9 +420,14 @@ def pause_run(run_name: str):
 
 
 @app.post("/api/runs/{run_name}/resume")
-def resume_run(run_name: str, provider: str = Query("gemini")):
+def resume_run(
+    run_name: str,
+    provider: str = Query("gemini"),
+    profile: str = Query("balanced"),
+):
     run_dir = _resolve_run(run_name)
     prov = provider if provider in ai_pick.PROVIDERS else "gemini"
+    prof = profile if profile in ai_pick.SAMPLING_PROFILES else "balanced"
     env_var = ai_pick.PROVIDERS[prov]["env_var"]
     api_key = _load_env_key(env_var)
     if not api_key:
@@ -427,6 +436,7 @@ def resume_run(run_name: str, provider: str = Query("gemini")):
         run_dir,
         api_key,
         provider=prov,
+        profile=prof,
         usage_path=OUTPUT_ROOT / f"{prov}_usage.json",
         auto_switch=True,
         fallback_keys={
@@ -435,7 +445,7 @@ def resume_run(run_name: str, provider: str = Query("gemini")):
             "groq": _load_env_key("GROQ_API_KEY"),
         },
     )
-    return {"started": True, "provider": prov}
+    return {"started": True, "provider": prov, "profile": prof}
 
 
 @app.get("/api/local-videos")
@@ -478,11 +488,13 @@ def _next_run_dir(project_name: str) -> Path:
 async def create_new_run(
     project_name: str = Form("project"),
     provider: str = Form("gemini"),
+    profile: str = Form("balanced"),
     custom_style: str = Form(""),
     local_video_paths: str = Form("[]"),
     files: list[UploadFile] = File(default=[]),
 ):
     prov = provider if provider in ai_pick.PROVIDERS else "gemini"
+    prof = profile if profile in ai_pick.SAMPLING_PROFILES else "balanced"
     env_var = ai_pick.PROVIDERS[prov]["env_var"]
     api_key = _load_env_key(env_var)
     if not api_key:
@@ -516,6 +528,7 @@ async def create_new_run(
         "project_name": project_name,
         "local_videos": [str(p) for p in chosen_local],
         "custom_style": custom_style.strip(),
+        "profile": prof,
         "weights": {},
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -525,6 +538,7 @@ async def create_new_run(
         run_dir,
         api_key,
         provider=prov,
+        profile=prof,
         custom=custom_style.strip(),
         usage_path=OUTPUT_ROOT / f"{prov}_usage.json",
         local_videos=[str(p) for p in chosen_local],
@@ -539,9 +553,14 @@ async def create_new_run(
 
 
 @app.post("/api/runs/{run_name}/rerun")
-def rerun_project(run_name: str, provider: str = Query("gemini")):
+def rerun_project(
+    run_name: str,
+    provider: str = Query("gemini"),
+    profile: str = Query("balanced"),
+):
     run_dir = _resolve_run(run_name)
     prov = provider if provider in ai_pick.PROVIDERS else "gemini"
+    prof = profile if profile in ai_pick.SAMPLING_PROFILES else "balanced"
     env_var = ai_pick.PROVIDERS[prov]["env_var"]
     api_key = _load_env_key(env_var)
     if not api_key:
@@ -563,6 +582,7 @@ def rerun_project(run_name: str, provider: str = Query("gemini")):
         "project_name": f"{base}_{prov}",
         "local_videos": [str(v) for v in videos],
         "custom_style": "",
+        "profile": prof,
         "weights": {},
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -572,6 +592,7 @@ def rerun_project(run_name: str, provider: str = Query("gemini")):
         new_dir,
         api_key,
         provider=prov,
+        profile=prof,
         usage_path=OUTPUT_ROOT / f"{prov}_usage.json",
         local_videos=[str(v) for v in videos],
         auto_switch=True,

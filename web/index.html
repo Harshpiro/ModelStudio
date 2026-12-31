@@ -422,6 +422,10 @@
       <span>Active AI model</span>
       <select id="providerSelect"></select>
     </div>
+    <div class="field" style="margin-top:4px">
+      <span>Sampling speed</span>
+      <select id="profileSelect"></select>
+    </div>
     <div class="run-list" id="runList"></div>
     <button class="btn" id="usageSideBtn" style="width:100%;font-size:12px">Usage &amp; Quotas</button>
     <div class="side-meta" id="feedbackMeta">Feedback summary loading...</div>
@@ -561,6 +565,7 @@
       feedbackTarget: null,
       feedbackDraft: { vote: 'good', tags: [], custom_note: '', mismatched_style: '' },
       provider: 'gemini',
+      profile: 'balanced',
     };
 
     async function api(url, opts) {
@@ -595,6 +600,19 @@
         `<option value="${p.id}" ${state.provider === p.id ? 'selected' : ''}>${p.label}</option>`
       ).join('');
       provEl.onchange = e => { state.provider = e.target.value; };
+
+      const profEl = document.getElementById('profileSelect');
+      if (profEl) {
+        const profs = state.meta?.sampling_profiles || [
+          { id: 'fast', label: 'Fast (fewer API calls)' },
+          { id: 'balanced', label: 'Balanced (default)' },
+          { id: 'thorough', label: 'Thorough (more poses)' },
+        ];
+        profEl.innerHTML = profs.map(p =>
+          `<option value="${p.id}" ${state.profile === p.id ? 'selected' : ''}>${p.label}</option>`
+        ).join('');
+        profEl.onchange = e => { state.profile = e.target.value; };
+      }
 
       const sortEl = document.getElementById('sortSelect');
       const opts = ['Overall', 'Technical quality', 'Potential', ...(state.meta?.styles || [])];
@@ -1014,12 +1032,12 @@
     };
     document.getElementById('resumeBtn').onclick = async () => {
       if (!state.activeRun) return;
-      await api(`/api/runs/${encodeURIComponent(state.activeRun)}/resume?provider=${encodeURIComponent(state.provider)}`, { method: 'POST' });
+      await api(`/api/runs/${encodeURIComponent(state.activeRun)}/resume?provider=${encodeURIComponent(state.provider)}&profile=${encodeURIComponent(state.profile)}`, { method: 'POST' });
       await selectRun(state.activeRun);
     };
     document.getElementById('rerunBtn').onclick = async () => {
       if (!state.activeRun) return;
-      const res = await api(`/api/runs/${encodeURIComponent(state.activeRun)}/rerun?provider=${encodeURIComponent(state.provider)}`, { method: 'POST' });
+      const res = await api(`/api/runs/${encodeURIComponent(state.activeRun)}/rerun?provider=${encodeURIComponent(state.provider)}&profile=${encodeURIComponent(state.profile)}`, { method: 'POST' });
       await refreshRuns();
       if (res.run?.name) await selectRun(res.run.name);
     };
@@ -1039,6 +1057,7 @@
       const fd = new FormData();
       fd.append('project_name', document.getElementById('newProjName').value || 'project');
       fd.append('provider', state.provider);
+      fd.append('profile', state.profile);
       fd.append('custom_style', document.getElementById('newProjCustom').value || '');
       const locals = [...document.querySelectorAll('.local-vid-cb:checked')].map(el => el.value);
       fd.append('local_video_paths', JSON.stringify(locals));

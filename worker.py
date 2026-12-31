@@ -21,6 +21,7 @@ from PIL import Image, ImageEnhance, ImageOps
 
 import ai_pick
 from intelligence import build_prompt_preferences
+from intelligence.similarity_engine import dhash_bits, hamming_distance
 
 VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".avi", ".webm")
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
@@ -299,6 +300,71 @@ def _analyse_photos_batch(
     return out
 
 
+def _frame_sharpness(img: Image.Image) -> float:
+    """Fast local sharpness score (Laplacian variance) for duplicate tie-breaking."""
+    try:
+        import cv2
+        import numpy as np
+
+        gray = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2GRAY)
+        return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _dedupe_before_step3(
+    pending: list[tuple[str, Path]],
+    all_jpgs: list[Path],
+    cached_reports: dict[str, dict],
+    max_hamming: int = 4,
+) -> tuple[list[tuple[str, Path]], list[str]]:
+    """Drop truly near-identical frames before Step 3 API scoring (keeps sharpest).
+
+    Uses conservative 64-bit dHash Hamming distance (default <= 4 / 64 bits) so
+    only near-identical bursts are skipped and distinct poses are always kept.
+    """
+    if not pending:
+        return [], []
+
+    # Seed anchor hashes from already-scored non-deduped frames so resume stays consistent
+    anchor_hashes: list[tuple[str, str]] = []
+    for p in all_jpgs:
+        ckey = photo_cache_key(p.name)
+        rep = cached_reports.get(ckey) or cached_reports.get(p.name)
+        if not rep or rep.get("deduped_before_step3"):
+            continue
+        try:
+            anchor_hashes.append((ckey, dhash_bits(_load_image(p))))
+        except Exception:  # noqa: BLE001
+            continue
+
+    scored_items: list[tuple[str, Path, str, float]] = []
+    for ckey, img_path in pending:
+        try:
+            im = _load_image(img_path)
+            h = dhash_bits(im)
+            sharp = _frame_sharpness(im)
+        except Exception:  # noqa: BLE001
+            h, sharp = "", 0.0
+        scored_items.append((ckey, img_path, h, sharp))
+
+    # Process sharpest pending frames first so each cluster keeps its sharpest shot
+    kept_pending: list[tuple[str, Path]] = []
+    skipped_keys: list[str] = []
+    for ckey, img_path, h, _sharp in sorted(scored_items, key=lambda x: -x[3]):
+        if h and any(hamming_distance(h, ah) <= max_hamming for _, ah in anchor_hashes):
+            skipped_keys.append(ckey)
+            continue
+        if h:
+            anchor_hashes.append((ckey, h))
+        kept_pending.append((ckey, img_path))
+
+    # Restore original filename order for deterministic batching
+    kept_set = {ck for ck, _ in kept_pending}
+    ordered_kept = [(ck, p) for ck, p in pending if ck in kept_set]
+    return ordered_kept, skipped_keys
+
+
 def _save_outputs_snapshot(run_dir: Path, custom: str, weights: dict[str, int], threshold: int = 70) -> None:
     idir = internal_dir_of(run_dir)
     extracted_dir = idir / "extracted"
@@ -449,6 +515,7 @@ def _run_job_for_provider(
     usage_path: Path,
     stop_event: threading.Event,
     extra_videos: list[str] | None = None,
+    profile: str = "balanced",
 ) -> None:
     cfg = ai_pick.PROVIDERS.get(provider, ai_pick.PROVIDERS["groq"])
     idir = internal_dir_of(run_dir)
@@ -481,22 +548,32 @@ def _run_job_for_provider(
         except Exception:  # noqa: BLE001
             combined_reasons = []
 
-    for v_idx, v_path in enumerate(videos):
-        if stop_event.is_set():
-            raise ai_pick.PausedByUserError("Paused by user.")
-        prefix = f"Video {v_idx + 1} of {total_v} · " if multi_video else ""
+    if multi_video:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        def on_pick_progress(frac: float, msg: str, idx: int = v_idx, pfx: str = prefix) -> None:
-            overall = (idx + frac) / max(1, total_v) * 0.55
-            write_status(
-                run_dir,
-                "running",
-                overall,
-                f"{pfx}{msg}",
-                f"Active model: {cfg['label']} · You can pause or switch projects anytime.",
-            )
+        is_gemini_mv = str(provider).startswith("gemini")
+        vid_workers = min(2, total_v) if is_gemini_mv else 1
+        reasons_lock = threading.Lock()
+        done_v = 0
 
-        if multi_video:
+        def _process_one_video(v_idx: int, v_path: Path) -> None:
+            nonlocal done_v
+            if stop_event.is_set():
+                raise ai_pick.PausedByUserError("Paused by user.")
+            prefix = f"Video {v_idx + 1} of {total_v} · "
+
+            def on_pick_progress(frac: float, msg: str, idx: int = v_idx, pfx: str = prefix) -> None:
+                with reasons_lock:
+                    base_done = done_v
+                overall = min(0.55, (base_done + frac) / max(1, total_v) * 0.55)
+                write_status(
+                    run_dir,
+                    "running",
+                    overall,
+                    f"{pfx}{msg}",
+                    f"Active model: {cfg['label']} · {vid_workers} video worker(s) · Profile: {profile}",
+                )
+
             sub_dir = idir / "videos" / v_path.stem
             picked, _ = ai_pick.run(
                 v_path,
@@ -505,27 +582,53 @@ def _run_job_for_provider(
                 limiter=limiter,
                 resume=True,
                 on_progress=on_pick_progress,
+                profile=profile,
             )
             sub_extracted = sub_dir / "_internal" / "extracted"
-            for p in picked:
-                fname = p.get("filename")
-                if not fname:
-                    continue
-                src = sub_extracted / fname
-                if src.is_file():
-                    dest_name = f"{v_path.stem}__frame{int(p['id'])}.jpg"
-                    shutil.copy2(src, extracted_dir / dest_name)
-                    combined_reasons.append(
-                        {
-                            "key": Path(dest_name).stem,
-                            "id": p["id"],
-                            "score": p.get("score", 0),
-                            "why": p.get("why", ""),
-                            "filename": dest_name,
-                        }
-                    )
-            (idir / "reasons.json").write_text(json.dumps(combined_reasons, indent=2), encoding="utf-8")
-        else:
+            with reasons_lock:
+                for p in picked:
+                    fname = p.get("filename")
+                    if not fname:
+                        continue
+                    src = sub_extracted / fname
+                    if src.is_file():
+                        dest_name = f"{v_path.stem}__frame{int(p['id'])}.jpg"
+                        shutil.copy2(src, extracted_dir / dest_name)
+                        combined_reasons.append(
+                            {
+                                "key": Path(dest_name).stem,
+                                "id": p["id"],
+                                "score": p.get("score", 0),
+                                "why": p.get("why", ""),
+                                "filename": dest_name,
+                            }
+                        )
+                (idir / "reasons.json").write_text(json.dumps(combined_reasons, indent=2), encoding="utf-8")
+                done_v += 1
+
+        with ThreadPoolExecutor(max_workers=vid_workers) as pool:
+            futures = [pool.submit(_process_one_video, i, vp) for i, vp in enumerate(videos)]
+            try:
+                for fut in as_completed(futures):
+                    fut.result()
+            except Exception:
+                for pf in futures:
+                    pf.cancel()
+                raise
+    else:
+        for v_idx, v_path in enumerate(videos):
+            if stop_event.is_set():
+                raise ai_pick.PausedByUserError("Paused by user.")
+
+            def on_pick_progress(frac: float, msg: str) -> None:
+                write_status(
+                    run_dir,
+                    "running",
+                    frac * 0.55,
+                    msg,
+                    f"Active model: {cfg['label']} · Profile: {profile} · You can pause or switch projects anytime.",
+                )
+
             ai_pick.run(
                 v_path,
                 client,
@@ -533,6 +636,7 @@ def _run_job_for_provider(
                 limiter=limiter,
                 resume=True,
                 on_progress=on_pick_progress,
+                profile=profile,
             )
 
     all_jpgs = sorted(p for p in extracted_dir.glob("*") if p.suffix.lower() in IMAGE_EXTS)
@@ -549,37 +653,100 @@ def _run_job_for_provider(
         if ckey not in cached_reports and img_path.name not in cached_reports:
             pending.append((ckey, img_path))
 
+    pending, skipped_dupes = _dedupe_before_step3(pending, all_jpgs, cached_reports, max_hamming=4)
+    if skipped_dupes:
+        for dup_key in skipped_dupes:
+            cached_reports[dup_key] = {
+                "overall_score": 0,
+                "technical_quality": 0,
+                "potential_score": 0,
+                "confidence": "high",
+                "uncertainty_reason": "",
+                "scores": {},
+                "why": "Near-duplicate of a sharper frame (skipped before Step 3 API scoring).",
+                "strengths": [],
+                "improvement_areas": [],
+                "crop_suggestions": [],
+                "recommended_styles": [],
+                "rejection_reasons": ["Near-duplicate of a sharper frame"],
+                "face_center": [0.5, 0.25],
+                "deduped_before_step3": True,
+            }
+        _save_analysis_cache(run_dir, custom, cached_reports)
+        _save_outputs_snapshot(run_dir, custom, weights, threshold=70)
+        write_status(
+            run_dir,
+            "running",
+            0.55,
+            f"Step 3 of 3 · Skipped {len(skipped_dupes)} near-duplicate frame(s) before scoring",
+            f"Active model: {cfg['label']} · Kept sharpest frame in each burst.",
+        )
+
     score_batch_size = 12 if str(provider).startswith("gemini") else 2
     batches = [pending[i:i + score_batch_size] for i in range(0, len(pending), score_batch_size)]
     total_b = max(1, len(batches))
+    is_gemini = str(provider).startswith("gemini")
+    step3_workers = min(3, len(batches)) if (is_gemini and len(batches) > 1) else 1
 
-    for b_idx, batch in enumerate(batches):
-        if stop_event.is_set():
-            raise ai_pick.PausedByUserError("Paused by user.")
-        frac = 0.55 + 0.45 * (b_idx / total_b)
+    if batches:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        def on_wait(_wait_sec: float, msg: str, f_val: float = frac) -> None:
-            write_status(
-                run_dir,
-                "running",
-                f_val,
-                msg,
-                f"Active model: {cfg['label']} · Auto-pacing so requests don't fail.",
-            )
+        cache_lock = threading.Lock()
+        done_batches = 0
+
+        def _score_batch(b_idx: int, batch: list[tuple[str, Path]]) -> tuple[int, dict[str, dict]]:
+            if stop_event.is_set():
+                raise ai_pick.PausedByUserError("Paused by user.")
+
+            def on_wait(_wait_sec: float, msg: str) -> None:
+                with cache_lock:
+                    cur_frac = 0.55 + 0.45 * (done_batches / total_b)
+                write_status(
+                    run_dir,
+                    "running",
+                    cur_frac,
+                    msg,
+                    f"Active model: {cfg['label']} · Auto-pacing so requests don't fail.",
+                )
+
+            loaded = [(ckey, _load_image(img_path)) for ckey, img_path in batch]
+            return b_idx, _analyse_photos_batch(client, loaded, custom, limiter=limiter, on_wait=on_wait)
 
         write_status(
             run_dir,
             "running",
-            frac,
-            f"Step 3 of 3 · Scoring batch {b_idx + 1} of {total_b} ({len(batch)} photos in 1 call)",
+            0.55,
+            f"Step 3 of 3 · Scoring {len(batches)} batch(es) ({step3_workers} parallel, up to {score_batch_size}/call)",
             f"Active model: {cfg['label']}",
         )
-        loaded = [(ckey, _load_image(img_path)) for ckey, img_path in batch]
-        results = _analyse_photos_batch(client, loaded, custom, limiter=limiter, on_wait=on_wait)
-        for ckey, report in results.items():
-            cached_reports[ckey] = report
-        _save_analysis_cache(run_dir, custom, cached_reports)
-        _save_outputs_snapshot(run_dir, custom, weights, threshold=70)
+
+        with ThreadPoolExecutor(max_workers=step3_workers) as pool:
+            futures = {
+                pool.submit(_score_batch, b_idx, batch): (b_idx, len(batch))
+                for b_idx, batch in enumerate(batches)
+            }
+            try:
+                for fut in as_completed(futures):
+                    b_idx, b_len = futures[fut]
+                    _, results = fut.result()
+                    with cache_lock:
+                        for ckey, report in results.items():
+                            cached_reports[ckey] = report
+                        _save_analysis_cache(run_dir, custom, cached_reports)
+                        _save_outputs_snapshot(run_dir, custom, weights, threshold=70)
+                        done_batches += 1
+                        cur_frac = 0.55 + 0.45 * (done_batches / total_b)
+                    write_status(
+                        run_dir,
+                        "running",
+                        cur_frac,
+                        f"Step 3 of 3 · Batch {done_batches} of {total_b} done ({b_len} photos scored)",
+                        f"Active model: {cfg['label']} · {step3_workers} parallel worker(s)",
+                    )
+            except Exception:
+                for pending_fut in futures:
+                    pending_fut.cancel()
+                raise
 
     _save_outputs_snapshot(run_dir, custom, weights, threshold=70)
     write_status(
@@ -602,6 +769,7 @@ def _run_job(
     extra_videos: list[str] | None = None,
     auto_switch: bool = False,
     fallback_keys: dict[str, str] | None = None,
+    profile: str = "balanced",
 ) -> None:
     # Build ordered provider queue: primary first, then other keyed providers if auto_switch is enabled
     candidates: list[tuple[str, str]] = [(provider, api_key)]
@@ -623,6 +791,7 @@ def _run_job(
                 cur_usage,
                 stop_event,
                 extra_videos=extra_videos,
+                profile=profile,
             )
             return
         except ai_pick.PausedByUserError:
@@ -689,6 +858,7 @@ def start_project(
     local_videos: list[str] | None = None,
     auto_switch: bool = False,
     fallback_keys: dict[str, str] | None = None,
+    profile: str = "balanced",
 ) -> bool:
     """Start (or resume) a project in a background thread. Returns False if already running."""
     key = str(run_dir.resolve())
@@ -710,7 +880,7 @@ def start_project(
         )
         t = threading.Thread(
             target=_run_job,
-            args=(run_dir, api_key, provider, custom, dict(weights or {}), usage_path, stop_ev, local_videos, auto_switch, fallback_keys),
+            args=(run_dir, api_key, provider, custom, dict(weights or {}), usage_path, stop_ev, local_videos, auto_switch, fallback_keys, profile),
             daemon=True,
             name=f"modelstudio-{run_dir.name}",
         )
