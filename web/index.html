@@ -364,52 +364,6 @@
       from { opacity: 0; transform: translateY(10px); }
       to { opacity: 1; transform: translateY(0); }
     }
-    .badge-export {
-      position: absolute;
-      bottom: 10px;
-      left: 10px;
-      background: rgba(9, 9, 11, 0.78);
-      backdrop-filter: blur(8px);
-      border: 1px solid rgba(255, 255, 255, 0.16);
-      border-radius: 7px;
-      padding: 4px 8px;
-      display: flex;
-      align-items: center;
-      gap: 5px;
-      font-size: 11px;
-      color: var(--text);
-      cursor: pointer;
-    }
-    .badge-export input { accent-color: var(--accent); margin: 0; cursor: pointer; }
-    .tag-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
-    .tag-chip {
-      font-size: 11px;
-      padding: 5px 10px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--muted);
-      cursor: pointer;
-      transition: all 0.16s var(--ease);
-    }
-    .tag-chip:hover { color: var(--text); border-color: #464656; }
-    .tag-chip.pos.active { background: rgba(16, 185, 129, 0.18); border-color: var(--ok); color: #6ee7b7; }
-    .tag-chip.neg.active { background: rgba(225, 29, 72, 0.2); border-color: var(--accent); color: #fda4af; }
-    .usage-card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 12px 14px;
-      margin-bottom: 10px;
-    }
-    .usage-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
-    .usage-table th, .usage-table td {
-      text-align: left;
-      padding: 7px 6px;
-      border-bottom: 1px solid var(--border);
-    }
-    .usage-table th { color: var(--muted); font-weight: 500; font-size: 11px; }
-    .vote-btn.mismatch.active { background: rgba(245, 158, 11, 0.18); border-color: var(--warn); color: #fcd34d; }
     .compact .card-body { display: none; }
     .compare-pair { display: grid; grid-template-columns: 1fr 1fr; width: 100%; height: 100%; }
   </style>
@@ -423,7 +377,6 @@
       <select id="providerSelect"></select>
     </div>
     <div class="run-list" id="runList"></div>
-    <button class="btn" id="usageSideBtn" style="width:100%;font-size:12px">Usage &amp; Quotas</button>
     <div class="side-meta" id="feedbackMeta">Feedback summary loading...</div>
   </aside>
 
@@ -431,8 +384,6 @@
     <div class="topbar">
       <h1 class="title" id="runTitle">Select a project</h1>
       <div class="actions">
-        <button class="btn" id="exportBtn">Export ZIP</button>
-        <button class="btn" id="usageBtn">Usage</button>
         <button class="btn" id="rerunBtn">↻ Re-run on model</button>
         <button class="btn" id="pauseBtn" style="display:none">⏸ Pause</button>
         <button class="btn btn-primary" id="resumeBtn" style="display:none">▶ Resume</button>
@@ -480,25 +431,6 @@
     <div class="grid" id="gallery"></div>
     <div id="drawerHost"></div>
   </main>
-
-  <div class="modal-backdrop" id="exportModal">
-    <div class="modal">
-      <div style="display:flex;justify-content:space-between;align-items:center">
-        <h3 style="margin:0;font-size:17px">Export ZIP</h3>
-        <button class="btn" id="closeExportBtn">Close</button>
-      </div>
-      <div style="font-size:12px;color:var(--muted)" id="exportSummaryText">Selected photos will be exported without modifying originals.</div>
-      <label style="display:flex;gap:8px;align-items:center;font-size:13px"><input type="checkbox" id="expOrig" checked /> Include Originals (full resolution)</label>
-      <label style="display:flex;gap:8px;align-items:center;font-size:13px"><input type="checkbox" id="expCrops" checked /> Include Crop Variants (respects locked crops &amp; preset)</label>
-      <label style="display:flex;gap:8px;align-items:center;font-size:13px"><input type="checkbox" id="expJson" checked /> Include JSON Report (`photo_scores.json` + `manifest.json`)</label>
-      <div style="display:flex;gap:8px">
-        <button class="btn" id="expSelectAllBtn" style="flex:1">Select all passing</button>
-        <button class="btn" id="expClearBtn" style="flex:1">Clear selection</button>
-      </div>
-      <button class="btn btn-primary" id="confirmExportBtn" style="padding:11px;font-size:14px">Download ZIP</button>
-      <div id="exportErr" style="font-size:12px;color:#fda4af"></div>
-    </div>
-  </div>
 
   <div class="modal-backdrop" id="newModal">
     <div class="modal">
@@ -555,11 +487,7 @@
       compare: false,
       compact: false,
       selectedCrops: {},
-      selectedExport: {},
       openGroupId: null,
-      drawerMode: null, // 'group' | 'feedback' | 'usage'
-      feedbackTarget: null,
-      feedbackDraft: { vote: 'good', tags: [], custom_note: '', mismatched_style: '' },
       provider: 'gemini',
     };
 
@@ -583,10 +511,9 @@
     }
 
     function renderFeedbackSummary(summary) {
-      const s = summary || { total_votes: 0, good_count: 0, bad_count: 0, mismatch_count: 0, positive_patterns: [], negative_patterns: [] };
+      const s = summary || { positive_patterns: [], negative_patterns: [], style_preferences: [] };
       const el = document.getElementById('feedbackMeta');
-      const counts = s.total_votes ? `${s.good_count || 0} good · ${s.bad_count || 0} bad${s.mismatch_count ? ` · ${s.mismatch_count} mismatch` : ''}` : 'no votes yet';
-      el.innerHTML = `<b>Feedback loop</b> (${counts})<br>Liked: ${(s.positive_patterns || []).join(', ') || 'add reason tags'}<br>Avoid: ${(s.negative_patterns || []).join(', ') || 'add reason tags'}`;
+      el.innerHTML = `<b>Feedback loop</b><br>Liked: ${s.positive_patterns.join(', ') || 'none yet'}<br>Avoid: ${s.negative_patterns.join(', ') || 'none yet'}`;
     }
 
     function renderControls() {
@@ -676,14 +603,6 @@
           grpBadge.textContent = `${g.members.length} similar`;
           stage.appendChild(grpBadge);
         }
-        const expLabel = document.createElement('label');
-        expLabel.className = 'badge-export';
-        const isChecked = state.selectedExport[p.id] !== false;
-        expLabel.innerHTML = `<input type="checkbox" ${isChecked ? 'checked' : ''} /> Export`;
-        expLabel.querySelector('input').onchange = e => {
-          state.selectedExport[p.id] = e.target.checked;
-        };
-        stage.appendChild(expLabel);
         card.appendChild(stage);
 
         const body = document.createElement('div');
@@ -727,36 +646,24 @@
         acts.className = 'card-actions';
         const goodBtn = document.createElement('button');
         goodBtn.className = 'vote-btn good' + (p.vote === 'good' ? ' active' : '');
-        goodBtn.textContent = '👍';
-        goodBtn.title = 'Positive feedback with reason tags';
-        goodBtn.onclick = () => openFeedbackDrawer(p, 'good');
+        goodBtn.textContent = '👍 Good';
+        goodBtn.onclick = () => sendVote(p, 'good');
 
         const badBtn = document.createElement('button');
         badBtn.className = 'vote-btn bad' + (p.vote === 'bad' ? ' active' : '');
-        badBtn.textContent = '👎';
-        badBtn.title = 'Reject / style mismatch feedback with reason tags';
-        badBtn.onclick = () => openFeedbackDrawer(p, 'bad');
+        badBtn.textContent = '👎 Bad';
+        badBtn.onclick = () => sendVote(p, 'bad');
 
         const grpBtn = document.createElement('button');
         grpBtn.className = 'vote-btn';
         grpBtn.textContent = g.members.length > 1 ? `Group (${g.members.length})` : 'Details';
         grpBtn.onclick = () => {
-          state.drawerMode = (state.drawerMode === 'group' && state.openGroupId === g.id) ? null : 'group';
-          state.openGroupId = state.drawerMode === 'group' ? g.id : null;
+          state.openGroupId = state.openGroupId === g.id ? null : g.id;
           renderDrawer();
         };
 
         acts.append(goodBtn, badBtn, grpBtn);
         body.appendChild(acts);
-        if (p.feedback && ((p.feedback.tags || []).length || p.feedback.vote === 'style_mismatch')) {
-          const fnote = document.createElement('div');
-          fnote.style.cssText = 'font-size:10px;color:var(--muted)';
-          const tagTxt = (p.feedback.tags || []).map(t => t.replace(/_/g, ' ')).join(', ');
-          fnote.textContent = p.feedback.vote === 'style_mismatch'
-            ? `Style mismatch${p.feedback.mismatched_style ? ` (${p.feedback.mismatched_style})` : ''}${tagTxt ? ` · ${tagTxt}` : ''}`
-            : tagTxt;
-          body.appendChild(fnote);
-        }
         card.appendChild(body);
         gal.appendChild(card);
       });
@@ -764,139 +671,8 @@
       renderDrawer();
     }
 
-    function openFeedbackDrawer(p, initialVote) {
-      const existing = p.feedback || {};
-      const useExisting = existing.vote && (existing.vote === initialVote || (initialVote === 'bad' && existing.vote === 'style_mismatch'));
-      state.feedbackTarget = p;
-      state.feedbackDraft = {
-        vote: useExisting ? existing.vote : initialVote,
-        tags: useExisting ? [...(existing.tags || [])] : [],
-        custom_note: existing.custom_note || '',
-        mismatched_style: existing.mismatched_style || '',
-      };
-      state.drawerMode = 'feedback';
-      state.openGroupId = null;
-      renderDrawer();
-    }
-
-    async function openUsageDrawer() {
-      state.drawerMode = 'usage';
-      state.openGroupId = null;
-      const host = document.getElementById('drawerHost');
-      host.innerHTML = `<div class="drawer"><div style="display:flex;justify-content:space-between;align-items:center"><h3 style="margin:0;font-size:15px">Usage Dashboard</h3><button class="btn" id="closeDrawerBtn">Close</button></div><div style="font-size:12px;color:var(--muted);margin-top:12px">Loading usage...</div></div>`;
-      document.getElementById('closeDrawerBtn').onclick = () => { state.drawerMode = null; renderDrawer(); };
-      const data = await api(`/api/usage?run_name=${encodeURIComponent(state.activeRun || '')}`);
-      const provHtml = (data.providers || []).map(p => `
-        <div class="usage-card">
-          <div style="display:flex;justify-content:space-between;align-items:center;font-size:13px">
-            <b>${p.label.split('(')[0].trim()}</b>
-            <span><b>${p.requests}/${p.limit_rpd}</b> req (${p.remaining_rpd} left)</span>
-          </div>
-          <div class="progress-track"><div class="progress-fill" style="width:${p.pct_rpd}%"></div></div>
-          <div style="font-size:11px;color:var(--muted);margin-top:6px">Tokens: ${Number(p.tokens || 0).toLocaleString()} / ${Number(p.limit_tpd || 0).toLocaleString()} · Model: ${p.model}</div>
-        </div>
-      `).join('');
-      const chunkRows = (data.chunks || []).map(c => `<tr><td>${c.stage}</td><td>${c.requests}</td><td>${c.detail}</td><td><b>${c.status}</b></td></tr>`).join('');
-      host.innerHTML = `<div class="drawer">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-          <h3 style="margin:0;font-size:15px">Usage Dashboard · ${data.date}</h3>
-          <button class="btn" id="closeDrawerBtn">Close</button>
-        </div>
-        ${provHtml}
-        <h4 style="margin:14px 0 4px;font-size:13px">Chunk inspector ${state.activeRun ? '· current project' : ''}</h4>
-        ${chunkRows ? `<table class="usage-table"><thead><tr><th>Stage</th><th>Count</th><th>Detail</th><th>Status</th></tr></thead><tbody>${chunkRows}</tbody></table>` : '<div style="font-size:12px;color:var(--muted)">Select a project to inspect chunks.</div>'}
-        <div style="font-size:11px;color:var(--muted);margin-top:14px">${data.note || ''}</div>
-      </div>`;
-      document.getElementById('closeDrawerBtn').onclick = () => { state.drawerMode = null; renderDrawer(); };
-    }
-
     function renderDrawer() {
       const host = document.getElementById('drawerHost');
-      if (state.drawerMode === 'usage') return;
-      if (state.drawerMode === 'feedback' && state.feedbackTarget) {
-        const p = state.feedbackTarget;
-        const d = state.feedbackDraft;
-        const tagPool = d.vote === 'good' ? (state.meta?.positive_tags || []) : (state.meta?.negative_tags || []);
-        const clsType = d.vote === 'good' ? 'pos' : 'neg';
-        const chipsHtml = tagPool.map(t =>
-          `<button class="tag-chip ${clsType} ${d.tags.includes(t) ? 'active' : ''}" data-tag="${t}">${t.replace(/_/g, ' ')}</button>`
-        ).join('');
-        const styleOpts = (state.meta?.styles || []).map(s =>
-          `<option value="${s.toLowerCase()}" ${d.mismatched_style === s.toLowerCase() ? 'selected' : ''}>${s}</option>`
-        ).join('');
-        host.innerHTML = `<div class="drawer">
-          <div style="display:flex;justify-content:space-between;align-items:center">
-            <h3 style="margin:0;font-size:15px">Feedback · ${p.id}</h3>
-            <button class="btn" id="closeFbBtn">Close</button>
-          </div>
-          <div style="margin-top:12px">${makeImgStage(p, state.selectedCrops[p.id] || 'Original (Full)')}</div>
-          <div class="card-actions" style="margin-top:12px">
-            <button class="vote-btn good ${d.vote === 'good' ? 'active' : ''}" data-mode="good">👍 Good</button>
-            <button class="vote-btn bad ${d.vote === 'bad' ? 'active' : ''}" data-mode="bad">👎 Reject</button>
-            <button class="vote-btn mismatch ${d.vote === 'style_mismatch' ? 'active' : ''}" data-mode="style_mismatch">↔ Style mismatch</button>
-          </div>
-          ${d.vote === 'style_mismatch' ? `<div class="field" style="margin-top:10px"><span>Doesn't fit style (still valid for others)</span><select id="fbMismatchStyle"><option value="">Choose style...</option>${styleOpts}</select></div>` : ''}
-          <div class="field" style="margin-top:12px">
-            <span>Select reason tag(s) (outfit-agnostic)</span>
-            <div class="tag-grid">${chipsHtml}</div>
-          </div>
-          <div class="field" style="margin-top:12px">
-            <span>Optional custom note</span>
-            <input type="text" id="fbCustomNote" value="${(d.custom_note || '').replace(/"/g, '&quot;')}" placeholder="e.g. slight blink, great jawline" />
-          </div>
-          <div style="display:flex;gap:8px;margin-top:14px">
-            <button class="btn btn-primary" id="saveFbBtn" style="flex:1">Save feedback</button>
-            ${p.feedback ? '<button class="btn" id="undoFbBtn">Undo</button>' : ''}
-          </div>
-        </div>`;
-        document.getElementById('closeFbBtn').onclick = () => { state.drawerMode = null; renderDrawer(); };
-        host.querySelectorAll('[data-mode]').forEach(b => {
-          b.onclick = () => { d.vote = b.dataset.mode; d.tags = []; renderDrawer(); };
-        });
-        host.querySelectorAll('[data-tag]').forEach(b => {
-          b.onclick = () => {
-            const t = b.dataset.tag;
-            d.tags = d.tags.includes(t) ? d.tags.filter(x => x !== t) : [...d.tags, t];
-            renderDrawer();
-          };
-        });
-        const msEl = document.getElementById('fbMismatchStyle');
-        if (msEl) msEl.onchange = e => { d.mismatched_style = e.target.value; };
-        const cnEl = document.getElementById('fbCustomNote');
-        if (cnEl) cnEl.oninput = e => { d.custom_note = e.target.value; };
-        document.getElementById('saveFbBtn').onclick = async () => {
-          const res = await api('/api/feedback', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              photo_id: p.id,
-              vote: d.vote,
-              tags: d.tags,
-              feedback_type: d.vote === 'good' ? 'positive' : (d.vote === 'style_mismatch' ? 'style_mismatch' : 'photo_rejection'),
-              custom_note: d.custom_note,
-              mismatched_style: d.mismatched_style,
-              preferred_styles: d.vote === 'good' ? (p.recommended_styles || []).slice(0, 3) : [],
-            }),
-          });
-          p.vote = d.vote;
-          p.feedback = res.saved;
-          renderFeedbackSummary(res.summary);
-          state.drawerMode = null;
-          renderGallery();
-        };
-        const undoBtn = document.getElementById('undoFbBtn');
-        if (undoBtn) {
-          undoBtn.onclick = async () => {
-            const res = await api(`/api/feedback/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
-            p.vote = null;
-            p.feedback = null;
-            renderFeedbackSummary(res.summary);
-            state.drawerMode = null;
-            renderGallery();
-          };
-        }
-        return;
-      }
       const g = (state.runData?.groups || []).find(x => x.id === state.openGroupId);
       if (!g) { host.innerHTML = ''; return; }
       const cards = g.members.map(m => {
@@ -915,11 +691,26 @@
       host.innerHTML = `<div class="drawer">
         <div style="display:flex;justify-content:space-between;align-items:center">
           <h3 style="margin:0;font-size:15px">Group · ${g.members.length} photo(s)</h3>
-          <button class="btn" id="closeGrpBtn">Close</button>
+          <button class="btn" onclick="state.openGroupId=null;renderDrawer()">Close</button>
         </div>
         <div class="drawer-grid">${cards}</div>
       </div>`;
-      document.getElementById('closeGrpBtn').onclick = () => { state.openGroupId = null; state.drawerMode = null; renderDrawer(); };
+    }
+
+    async function sendVote(p, vote) {
+      const res = await api('/api/feedback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          photo_id: p.id,
+          vote,
+          tags: vote === 'good' ? ['good_shot'] : ['weak_shot'],
+          preferred_styles: vote === 'good' ? (p.recommended_styles || []).slice(0, 3) : [],
+        }),
+      });
+      p.vote = vote;
+      renderFeedbackSummary(res.summary);
+      renderGallery();
     }
 
     async function selectRun(name) {
@@ -951,62 +742,6 @@
     document.getElementById('compareToggle').onchange = e => { state.compare = e.target.checked; renderGallery(); };
     document.getElementById('compactToggle').onchange = e => { state.compact = e.target.checked; renderGallery(); };
 
-    document.getElementById('usageBtn').onclick = openUsageDrawer;
-    document.getElementById('usageSideBtn').onclick = openUsageDrawer;
-    document.getElementById('exportBtn').onclick = () => {
-      if (!state.activeRun) return;
-      const passing = (state.runData?.groups || []).filter(g => g.leader.overall >= state.threshold && !(g.leader.rejection_reasons || []).length).map(g => g.leader);
-      const selected = passing.filter(p => state.selectedExport[p.id] !== false);
-      document.getElementById('exportErr').textContent = '';
-      document.getElementById('exportSummaryText').textContent = `${selected.length} of ${passing.length} passing photo(s) selected · preset: ${state.preset}`;
-      document.getElementById('exportModal').classList.add('open');
-    };
-    document.getElementById('closeExportBtn').onclick = () => document.getElementById('exportModal').classList.remove('open');
-    document.getElementById('expSelectAllBtn').onclick = () => {
-      (state.runData?.groups || []).forEach(g => { state.selectedExport[g.leader.id] = true; });
-      renderGallery();
-      document.getElementById('exportBtn').click();
-    };
-    document.getElementById('expClearBtn').onclick = () => {
-      (state.runData?.groups || []).forEach(g => { state.selectedExport[g.leader.id] = false; });
-      renderGallery();
-      document.getElementById('exportBtn').click();
-    };
-    document.getElementById('confirmExportBtn').onclick = async () => {
-      const passing = (state.runData?.groups || []).filter(g => g.leader.overall >= state.threshold && !(g.leader.rejection_reasons || []).length).map(g => g.leader);
-      const photo_ids = passing.filter(p => state.selectedExport[p.id] !== false).map(p => p.id);
-      if (!photo_ids.length) {
-        document.getElementById('exportErr').textContent = 'Select at least one photo first.';
-        return;
-      }
-      try {
-        const resp = await fetch(`/api/runs/${encodeURIComponent(state.activeRun)}/export`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            photo_ids,
-            crop_choices: state.selectedCrops,
-            preset: state.preset,
-            include_originals: document.getElementById('expOrig').checked,
-            include_crop_variants: document.getElementById('expCrops').checked,
-            include_json_report: document.getElementById('expJson').checked,
-          }),
-        });
-        if (!resp.ok) throw new Error(await resp.text());
-        const blob = await resp.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${state.activeRun}_ModelStudio_Export.zip`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
-        document.getElementById('exportModal').classList.remove('open');
-      } catch (err) {
-        document.getElementById('exportErr').textContent = err.message || 'Export failed.';
-      }
-    };
     document.getElementById('pauseBtn').onclick = async () => {
       if (!state.activeRun) return;
       await api(`/api/runs/${encodeURIComponent(state.activeRun)}/pause`, { method: 'POST' });
