@@ -1,8 +1,9 @@
-"""Local feedback loop for ModelStudio AI (in-context preference learning).
+"""Intelligent local feedback loop for ModelStudio AI (in-context preference learning).
 
-Stores user votes in `output/feedback.json` and distills them into a compact
-preference summary that is injected into future vision-model prompts.
+Stores rich per-photo feedback in `feedback/feedback.json` and distills it into
+a compact, outfit-agnostic preference summary for future vision-model prompts.
 Note: This is in-context preference learning, not model fine-tuning.
+Preference learning is kept strictly separate from objective technical-quality scoring.
 """
 from __future__ import annotations
 
@@ -14,21 +15,30 @@ from pathlib import Path
 FEEDBACK_PATH = Path(__file__).resolve().parent / "feedback.json"
 
 QUICK_TAGS_GOOD = [
-    "natural_expression",
+    "great_expression",
     "strong_posture",
-    "clean_composition",
+    "confident_vibe",
+    "good_facial_angle",
+    "good_composition",
+    "natural_look",
+    "model_like",
     "good_lighting",
-    "great_outfit",
-    "confident",
 ]
 QUICK_TAGS_BAD = [
     "open_mouth",
     "awkward_hands",
     "blurry",
-    "closed_eyes",
+    "bad_posture",
+    "unflattering_angle",
+    "weak_expression",
+    "poor_lighting",
+    "bad_background",
+    "unnatural_edit",
     "too_similar",
-    "bad_framing",
 ]
+
+# Legacy generic placeholders that carry no actionable reason signal
+_GENERIC_TAGS = {"good shot", "weak shot", "good_shot", "weak_shot"}
 
 
 def _load_records(path: Path = FEEDBACK_PATH) -> list[dict]:
@@ -53,15 +63,36 @@ def record_vote(
     vote: str,
     tags: list[str] | None = None,
     preferred_styles: list[str] | None = None,
+    feedback_type: str = "",
+    custom_note: str = "",
+    mismatched_style: str = "",
     path: Path = FEEDBACK_PATH,
 ) -> dict:
-    """Save or update a user vote for `photo_id`."""
-    vote_norm = "good" if str(vote).lower() in ("good", "up", "like", "1") else "bad"
+    """Save or update a rich feedback entry for `photo_id`."""
+    vote_raw = str(vote).lower().strip()
+    if vote_raw in ("good", "up", "like", "1"):
+        vote_norm = "good"
+    elif vote_raw in ("style_mismatch", "mismatch"):
+        vote_norm = "style_mismatch"
+    else:
+        vote_norm = "bad"
+
+    if not feedback_type:
+        if vote_norm == "good":
+            feedback_type = "positive"
+        elif vote_norm == "style_mismatch":
+            feedback_type = "style_mismatch"
+        else:
+            feedback_type = "photo_rejection"
+
     entry = {
         "photo_id": str(photo_id),
         "vote": vote_norm,
+        "feedback_type": feedback_type,
         "tags": [str(t).strip() for t in (tags or []) if str(t).strip()],
         "preferred_styles": [str(s).strip().lower() for s in (preferred_styles or []) if str(s).strip()],
+        "mismatched_style": str(mismatched_style or "").strip().lower(),
+        "custom_note": str(custom_note or "").strip(),
         "timestamp": datetime.now().strftime("%Y-%m-%d"),
     }
     records = [r for r in _load_records(path) if r.get("photo_id") != entry["photo_id"]]
@@ -70,32 +101,63 @@ def record_vote(
     return entry
 
 
+def delete_vote(photo_id: str, path: Path = FEEDBACK_PATH) -> bool:
+    """Undo/remove feedback for `photo_id`. Returns True if a record was removed."""
+    records = _load_records(path)
+    kept = [r for r in records if str(r.get("photo_id")) != str(photo_id)]
+    if len(kept) == len(records):
+        return False
+    _save_records(kept, path)
+    return True
+
+
 def get_vote_map(path: Path = FEEDBACK_PATH) -> dict[str, dict]:
     """Return {photo_id: entry} for fast UI lookups."""
     return {str(r.get("photo_id")): r for r in _load_records(path) if r.get("photo_id")}
 
 
-def build_summary(path: Path = FEEDBACK_PATH, max_items: int = 5) -> dict:
-    """Build a compact local preference summary from saved votes."""
+def build_summary(path: Path = FEEDBACK_PATH, max_items: int = 6) -> dict:
+    """Build a compact local preference summary from saved feedback records."""
     records = _load_records(path)
     pos_tags: Counter[str] = Counter()
     neg_tags: Counter[str] = Counter()
+    mismatches: Counter[str] = Counter()
     styles: Counter[str] = Counter()
+    good_count = 0
+    bad_count = 0
+    mismatch_count = 0
 
     for r in records:
         vote = r.get("vote")
-        tags = [str(t).replace("_", " ").strip() for t in (r.get("tags") or []) if str(t).strip()]
+        ftype = r.get("feedback_type") or ""
+        raw_tags = [str(t).strip() for t in (r.get("tags") or []) if str(t).strip()]
+        clean_tags = [
+            t.replace("_", " ") for t in raw_tags
+            if t.lower() not in _GENERIC_TAGS and t.replace("_", " ").lower() not in _GENERIC_TAGS
+        ]
         if vote == "good":
-            pos_tags.update(tags)
+            good_count += 1
+            pos_tags.update(clean_tags)
             for s in r.get("preferred_styles") or []:
                 if str(s).strip():
                     styles[str(s).strip().lower()] += 1
-        elif vote == "bad":
-            neg_tags.update(tags)
+        elif vote == "style_mismatch" or ftype == "style_mismatch":
+            mismatch_count += 1
+            ms = str(r.get("mismatched_style") or "").strip().lower()
+            if ms:
+                mismatches[ms] += 1
+        else:
+            bad_count += 1
+            neg_tags.update(clean_tags)
 
     return {
+        "total_votes": len(records),
+        "good_count": good_count,
+        "bad_count": bad_count,
+        "mismatch_count": mismatch_count,
         "positive_patterns": [k for k, _ in pos_tags.most_common(max_items)],
         "negative_patterns": [k for k, _ in neg_tags.most_common(max_items)],
+        "style_mismatches": [k for k, _ in mismatches.most_common(max_items)],
         "style_preferences": [k for k, _ in styles.most_common(max_items)],
     }
 
@@ -103,8 +165,9 @@ def build_summary(path: Path = FEEDBACK_PATH, max_items: int = 5) -> dict:
 def format_prompt_hint(path: Path = FEEDBACK_PATH) -> str:
     """Compact outfit-agnostic preference block injected into prompts.
 
-    Deliberately excludes style_preferences so feedback never overfits to a
-    previous video's outfit/vibe — only expression, posture, hands & quality cues.
+    Deliberately excludes style_preferences and style_mismatches so feedback
+    never overfits to a previous video's outfit/vibe — only face, expression,
+    posture & hand-quality cues are sent to the model.
     """
     summary = build_summary(path)
     parts: list[str] = []
@@ -116,5 +179,5 @@ def format_prompt_hint(path: Path = FEEDBACK_PATH) -> str:
         return ""
     return (
         "USER QUALITY PREFERENCES (outfit-agnostic — apply to face, expression, posture & hands ONLY, "
-        "not clothing style): " + " | ".join(parts) + ". "
+        "not clothing style, and keep technical_quality objective): " + " | ".join(parts) + ". "
     )
