@@ -1,0 +1,813 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ModelStudio AI</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #09090b;
+      --panel: #111115;
+      --card: #15151a;
+      --card-hover: #1b1b22;
+      --border: #26262f;
+      --text: #f4f4f6;
+      --muted: #9898a6;
+      --accent: #e11d48;
+      --accent-soft: rgba(225, 29, 72, 0.14);
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --radius: 14px;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at 20% 0%, #19131c 0%, var(--bg) 42%);
+      color: var(--text);
+      display: flex;
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+    /* Sidebar */
+    .sidebar {
+      width: 280px;
+      flex-shrink: 0;
+      background: rgba(17, 17, 21, 0.9);
+      backdrop-filter: blur(12px);
+      border-right: 1px solid var(--border);
+      padding: 20px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 4px 8px 10px;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.02em;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--accent);
+      box-shadow: 0 0 14px var(--accent);
+    }
+    .run-list { display: flex; flex-direction: column; gap: 6px; }
+    .run-btn {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 13px;
+      cursor: pointer;
+      transition: all 0.2s var(--ease);
+    }
+    .run-btn:hover { background: var(--card); color: var(--text); }
+    .run-btn.active {
+      background: var(--accent);
+      color: #fff;
+      font-weight: 600;
+      box-shadow: 0 6px 20px rgba(225, 29, 72, 0.28);
+    }
+    .side-meta {
+      margin-top: auto;
+      font-size: 12px;
+      color: var(--muted);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      line-height: 1.5;
+    }
+
+    /* Main */
+    .main {
+      flex: 1;
+      padding: 24px 28px 60px;
+      min-width: 0;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 18px;
+    }
+    .title { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; margin: 0; }
+    .actions { display: flex; gap: 8px; align-items: center; }
+    .btn {
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.2s var(--ease);
+    }
+    .btn:hover { border-color: #3f3f4c; transform: translateY(-1px); }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-primary:hover { filter: brightness(1.08); }
+
+    /* Controls bar */
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      align-items: center;
+      background: rgba(21, 21, 26, 0.85);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      margin-bottom: 20px;
+    }
+    .ctrl { display: flex; flex-direction: column; gap: 5px; font-size: 11px; color: var(--muted); }
+    .ctrl select, .ctrl input[type="range"] { accent-color: var(--accent); }
+    select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+    }
+    .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+    .chip {
+      font-size: 11px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--muted);
+      cursor: pointer;
+      transition: all 0.18s var(--ease);
+    }
+    .chip:hover { color: var(--text); border-color: #464656; }
+    .chip.active { background: var(--accent-soft); border-color: var(--accent); color: #fff; }
+
+    /* Status banner */
+    .status-banner {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 12px;
+      padding: 12px 16px;
+      margin-bottom: 18px;
+      display: none;
+      animation: fadeSlide 0.35s var(--ease);
+    }
+    .progress-track {
+      height: 6px;
+      background: #23232c;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 8px;
+    }
+    .progress-fill {
+      height: 100%;
+      background: linear-gradient(90deg, var(--accent), #fb7185);
+      transition: width 0.5s var(--ease);
+    }
+
+    /* Gallery grid */
+    .grid {
+      display: grid;
+      gap: 16px;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      transition: transform 0.28s var(--ease), border-color 0.28s var(--ease), box-shadow 0.28s var(--ease);
+      animation: cardIn 0.42s var(--ease) both;
+    }
+    .card:hover {
+      transform: translateY(-4px);
+      border-color: #3e3e4d;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+    }
+    /* Real Hover Crop-Variant Frame */
+    .img-stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 4 / 5;
+      background: #0c0c10;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .img-stage img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: 50% 18%;
+      transition: transform 0.45s var(--ease), object-position 0.45s var(--ease), filter 0.35s var(--ease);
+    }
+    .img-stage.crop-full img { object-fit: contain; transform: scale(1); }
+    .img-stage.crop-head { object-fit: cover; }
+    .img-stage.crop-head img { object-fit: cover; object-position: 50% 8%; transform: scale(1.04); }
+    .img-stage.crop-center img { object-fit: cover; object-position: 50% 45%; transform: scale(1.04); }
+    .img-stage.crop-square { aspect-ratio: 1 / 1; }
+    .img-stage.crop-square img { object-fit: cover; object-position: 50% 18%; }
+    .img-stage.crop-tight img { object-fit: cover; object-position: 50% 16%; transform: scale(1.28); }
+    .badge-rank {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      background: rgba(9, 9, 11, 0.78);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 9px;
+      border-radius: 999px;
+    }
+    .badge-group {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 9px;
+      border-radius: 999px;
+    }
+    .card-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+    .scores { font-size: 12px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; }
+    .scores strong { color: var(--text); }
+    .crop-bar { display: flex; gap: 7px; flex-wrap: wrap; }
+    .crop-chip {
+      font-size: 12px;
+      font-weight: 500;
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      cursor: pointer;
+      transition: all 0.18s var(--ease);
+    }
+    .crop-chip:hover, .crop-chip.active {
+      border-color: var(--accent);
+      color: #fff;
+      background: var(--accent-soft);
+      transform: translateY(-1px);
+    }
+    .card-actions { display: flex; gap: 6px; }
+    .vote-btn {
+      flex: 1;
+      padding: 6px 8px;
+      font-size: 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      cursor: pointer;
+      transition: all 0.18s var(--ease);
+    }
+    .vote-btn:hover { border-color: #464656; }
+    .vote-btn.good.active { background: rgba(16, 185, 129, 0.18); border-color: var(--ok); color: #6ee7b7; }
+    .vote-btn.bad.active { background: rgba(225, 29, 72, 0.2); border-color: var(--accent); color: #fda4af; }
+
+    /* Right-side sliding Details / Group Drawer */
+    .drawer {
+      position: fixed;
+      top: 0;
+      right: 0;
+      width: 400px;
+      max-width: 92vw;
+      height: 100vh;
+      overflow-y: auto;
+      background: rgba(17, 17, 21, 0.97);
+      backdrop-filter: blur(14px);
+      border-left: 1px solid var(--border);
+      padding: 20px;
+      z-index: 50;
+      box-shadow: -20px 0 50px rgba(0, 0, 0, 0.55);
+      animation: slideInRight 0.3s var(--ease);
+    }
+    .drawer-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 14px;
+      margin-top: 14px;
+    }
+    /* New Project Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.65);
+      backdrop-filter: blur(6px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 80;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 480px;
+      max-width: 94vw;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+      animation: cardIn 0.25s var(--ease);
+    }
+    .field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); }
+    .field input[type="text"], .field input[type="file"], .field select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 11px;
+      font-size: 13px;
+    }
+    @keyframes slideInRight {
+      from { transform: translateX(100%); opacity: 0.6; }
+      to { transform: translateX(0); opacity: 1; }
+    }
+
+    @keyframes cardIn {
+      from { opacity: 0; transform: translateY(14px) scale(0.98); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    @keyframes fadeSlide {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .compact .card-body { display: none; }
+    .compare-pair { display: grid; grid-template-columns: 1fr 1fr; width: 100%; height: 100%; }
+  </style>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-dot"></span>ModelStudio AI</div>
+    <button class="btn btn-primary" id="newProjBtn" style="width:100%">+ New Project</button>
+    <div class="field" style="margin-top:4px">
+      <span>Active AI model</span>
+      <select id="providerSelect"></select>
+    </div>
+    <div class="run-list" id="runList"></div>
+    <div class="side-meta" id="feedbackMeta">Feedback summary loading...</div>
+  </aside>
+
+  <main class="main">
+    <div class="topbar">
+      <h1 class="title" id="runTitle">Select a project</h1>
+      <div class="actions">
+        <button class="btn" id="rerunBtn">↻ Re-run on model</button>
+        <button class="btn" id="pauseBtn" style="display:none">⏸ Pause</button>
+        <button class="btn btn-primary" id="resumeBtn" style="display:none">▶ Resume</button>
+        <button class="btn" id="deleteBtn">Delete</button>
+      </div>
+    </div>
+
+    <div class="status-banner" id="statusBanner">
+      <div id="statusHeadline" style="font-weight:600;font-size:13px"></div>
+      <div id="statusDetail" style="font-size:12px;color:var(--muted);margin-top:2px"></div>
+      <div class="progress-track"><div class="progress-fill" id="progressFill" style="width:0%"></div></div>
+    </div>
+
+    <div class="controls">
+      <div class="ctrl">
+        <span>Quality threshold: <b id="threshVal">70</b></span>
+        <input id="threshSlider" type="range" min="0" max="100" value="70" />
+      </div>
+      <div class="ctrl">
+        <span>Sort &amp; rank by</span>
+        <select id="sortSelect"></select>
+      </div>
+      <div class="ctrl">
+        <span>Grid</span>
+        <select id="gridSelect">
+          <option value="2">2 cols</option>
+          <option value="3" selected>3 cols</option>
+          <option value="4">4 cols</option>
+          <option value="6">6 cols</option>
+          <option value="8">8 cols</option>
+        </select>
+      </div>
+      <div class="ctrl">
+        <span>Stage 2 Look Preset</span>
+        <div class="chips" id="presetChips"></div>
+      </div>
+      <label style="font-size:12px;color:var(--muted);display:flex;gap:6px;align-items:center;cursor:pointer">
+        <input type="checkbox" id="compareToggle" /> Before / After
+      </label>
+      <label style="font-size:12px;color:var(--muted);display:flex;gap:6px;align-items:center;cursor:pointer">
+        <input type="checkbox" id="compactToggle" /> Compact
+      </label>
+    </div>
+
+    <div class="grid" id="gallery"></div>
+    <div id="drawerHost"></div>
+  </main>
+
+  <div class="modal-backdrop" id="newModal">
+    <div class="modal">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <h3 style="margin:0;font-size:17px">New Project</h3>
+        <button class="btn" id="closeModalBtn">Close</button>
+      </div>
+      <div class="field">
+        <span>Project name</span>
+        <input type="text" id="newProjName" placeholder="e.g. rooftop_shoot" />
+      </div>
+      <div class="field">
+        <span>Upload photos or videos (any size)</span>
+        <input type="file" id="newProjFiles" multiple accept="image/*,video/*" />
+      </div>
+      <div class="field">
+        <span>Or include local video(s) from C:\vscode</span>
+        <div id="localVidList" style="display:flex;flex-direction:column;gap:5px;max-height:130px;overflow-y:auto"></div>
+      </div>
+      <div class="field">
+        <span>Custom style (optional)</span>
+        <input type="text" id="newProjCustom" placeholder="e.g. old money, moody night" />
+      </div>
+      <button class="btn btn-primary" id="startProjBtn" style="padding:11px;font-size:14px">Start in background</button>
+      <div id="newProjErr" style="font-size:12px;color:#fda4af"></div>
+    </div>
+  </div>
+
+  <script>
+    const CROP_CSS = {
+      'Original (Full)': 'crop-full',
+      '4:5 Head-Safe Top': 'crop-head',
+      '4:5 Centered': 'crop-center',
+      '1:1 Portrait Square': 'crop-square',
+      'Upper-Body Tight': 'crop-tight',
+    };
+    const SHORT_CROP = {
+      'Original (Full)': 'Full',
+      '4:5 Head-Safe Top': 'Head 4:5',
+      '4:5 Centered': 'Center 4:5',
+      '1:1 Portrait Square': '1:1',
+      'Upper-Body Tight': 'Tight',
+    };
+
+    const state = {
+      meta: null,
+      runs: [],
+      activeRun: null,
+      runData: null,
+      preset: 'Original',
+      sortBy: 'Overall',
+      threshold: 70,
+      cols: 3,
+      compare: false,
+      compact: false,
+      selectedCrops: {},
+      openGroupId: null,
+      provider: 'gemini',
+    };
+
+    async function api(url, opts) {
+      const r = await fetch(url, opts);
+      if (!r.ok) throw new Error(await r.text());
+      return r.json();
+    }
+
+    function renderSidebar() {
+      const el = document.getElementById('runList');
+      el.innerHTML = '';
+      state.runs.forEach(r => {
+        const b = document.createElement('button');
+        b.className = 'run-btn' + (state.activeRun === r.name ? ' active' : '');
+        const icon = r.running ? '⏳ ' : (r.state === 'paused' ? '⏸ ' : '');
+        b.textContent = `${icon}${r.label}${r.ranked_count ? ` (${r.ranked_count})` : ''}`;
+        b.onclick = () => selectRun(r.name);
+        el.appendChild(b);
+      });
+    }
+
+    function renderFeedbackSummary(summary) {
+      const s = summary || { positive_patterns: [], negative_patterns: [], style_preferences: [] };
+      const el = document.getElementById('feedbackMeta');
+      el.innerHTML = `<b>Feedback loop</b><br>Liked: ${s.positive_patterns.join(', ') || 'none yet'}<br>Avoid: ${s.negative_patterns.join(', ') || 'none yet'}`;
+    }
+
+    function renderControls() {
+      const provEl = document.getElementById('providerSelect');
+      provEl.innerHTML = (state.meta?.providers || []).map(p =>
+        `<option value="${p.id}" ${state.provider === p.id ? 'selected' : ''}>${p.label}</option>`
+      ).join('');
+      provEl.onchange = e => { state.provider = e.target.value; };
+
+      const sortEl = document.getElementById('sortSelect');
+      const opts = ['Overall', 'Technical quality', 'Potential', ...(state.meta?.styles || [])];
+      sortEl.innerHTML = opts.map(o => `<option value="${o}" ${state.sortBy === o ? 'selected' : ''}>${o}</option>`).join('');
+
+      const presetEl = document.getElementById('presetChips');
+      presetEl.innerHTML = '';
+      (state.meta?.presets || ['Original']).forEach(p => {
+        const c = document.createElement('button');
+        c.className = 'chip' + (state.preset === p ? ' active' : '');
+        c.textContent = p;
+        c.onclick = () => { state.preset = p; renderControls(); renderGallery(); };
+        presetEl.appendChild(c);
+      });
+    }
+
+    function scoreForSort(p) {
+      if (state.sortBy === 'Technical quality') return p.technical_quality ?? p.overall;
+      if (state.sortBy === 'Potential') return p.potential;
+      if (state.sortBy === 'Overall') return p.overall;
+      return Number(p.scores?.[state.sortBy] ?? 0);
+    }
+
+    function renderStatus() {
+      const r = state.runData?.run;
+      const banner = document.getElementById('statusBanner');
+      const pauseBtn = document.getElementById('pauseBtn');
+      const resumeBtn = document.getElementById('resumeBtn');
+      if (!r) return;
+      document.getElementById('runTitle').textContent = r.label;
+      pauseBtn.style.display = r.running ? 'inline-flex' : 'none';
+      resumeBtn.style.display = (!r.running && (r.state === 'paused' || r.state === 'error')) ? 'inline-flex' : 'none';
+      if (r.running || r.state === 'paused' || r.state === 'error') {
+        banner.style.display = 'block';
+        document.getElementById('statusHeadline').textContent = r.headline || r.state;
+        document.getElementById('statusDetail').textContent = r.detail || r.error || '';
+        document.getElementById('progressFill').style.width = `${Math.round((r.progress || 0) * 100)}%`;
+      } else {
+        banner.style.display = 'none';
+      }
+    }
+
+    function makeImgStage(p, cropName) {
+      const cls = CROP_CSS[cropName] || 'crop-full';
+      const srcStyled = `/api/image/${encodeURIComponent(state.activeRun)}/${encodeURIComponent(p.name)}?preset=${encodeURIComponent(state.preset)}&max_size=760`;
+      if (state.compare && state.preset !== 'Original') {
+        const srcOrig = `/api/image/${encodeURIComponent(state.activeRun)}/${encodeURIComponent(p.name)}?preset=Original&max_size=760`;
+        return `<div class="img-stage ${cls}"><div class="compare-pair"><img src="${srcOrig}" alt="Before" loading="lazy"/><img src="${srcStyled}" alt="After" loading="lazy"/></div></div>`;
+      }
+      return `<div class="img-stage ${cls}"><img src="${srcStyled}" alt="${p.name}" loading="lazy"/></div>`;
+    }
+
+    function renderGallery() {
+      const gal = document.getElementById('gallery');
+      gal.style.gridTemplateColumns = `repeat(${state.cols}, minmax(0, 1fr))`;
+      gal.className = 'grid' + (state.compact ? ' compact' : '');
+      const groups = (state.runData?.groups || [])
+        .filter(g => g.leader.overall >= state.threshold && !(g.leader.rejection_reasons || []).length)
+        .sort((a, b) => scoreForSort(b.leader) - scoreForSort(a.leader));
+
+      gal.innerHTML = '';
+      groups.forEach((g, idx) => {
+        const p = g.leader;
+        const activeCrop = state.selectedCrops[p.id] || 'Original (Full)';
+        const card = document.createElement('article');
+        card.className = 'card';
+        card.style.animationDelay = `${Math.min(idx * 35, 350)}ms`;
+
+        const stageWrap = document.createElement('div');
+        stageWrap.innerHTML = makeImgStage(p, activeCrop);
+        const stage = stageWrap.firstChild;
+        const rankBadge = document.createElement('span');
+        rankBadge.className = 'badge-rank';
+        rankBadge.textContent = `#${idx + 1} · ${Math.round(p.overall)} → ${Math.round(p.potential)}`;
+        stage.appendChild(rankBadge);
+        if (g.members.length > 1) {
+          const grpBadge = document.createElement('span');
+          grpBadge.className = 'badge-group';
+          grpBadge.textContent = `${g.members.length} similar`;
+          stage.appendChild(grpBadge);
+        }
+        card.appendChild(stage);
+
+        const body = document.createElement('div');
+        body.className = 'card-body';
+
+        const scores = document.createElement('div');
+        scores.className = 'scores';
+        const tech = p.technical_quality != null ? `<span>Tech <strong>${Math.round(p.technical_quality)}</strong></span>` : '';
+        const conf = p.confidence ? `<span>Conf <strong>${p.confidence}</strong></span>` : '';
+        const sortChip = (state.sortBy !== 'Overall' && state.sortBy !== 'Technical quality' && state.sortBy !== 'Potential')
+          ? `<span>${state.sortBy} <strong>${Math.round(scoreForSort(p))}</strong></span>` : '';
+        scores.innerHTML = `<span>Score <strong>${Math.round(p.overall)}</strong></span>${tech}${conf}${sortChip}`;
+        body.appendChild(scores);
+
+        // Personalized hover crop-variant bar (only curated templates for THIS photo)
+        const cropBar = document.createElement('div');
+        cropBar.className = 'crop-bar';
+        const suggested = (p.crop_suggestions || []).filter(v => CROP_CSS[v]);
+        const curated = ['Original (Full)', ...suggested.filter(v => v !== 'Original (Full)')];
+        if (curated.length === 1) curated.push('4:5 Head-Safe Top');
+        curated.forEach(v => {
+          const chip = document.createElement('button');
+          chip.className = 'crop-chip' + (activeCrop === v ? ' active' : '');
+          chip.textContent = SHORT_CROP[v] || v;
+          chip.title = `Hover to preview ${v} · Click to keep`;
+          chip.onmouseenter = () => {
+            stage.className = `img-stage ${CROP_CSS[v] || 'crop-full'}`;
+          };
+          chip.onmouseleave = () => {
+            stage.className = `img-stage ${CROP_CSS[state.selectedCrops[p.id] || 'Original (Full)'] || 'crop-full'}`;
+          };
+          chip.onclick = () => {
+            state.selectedCrops[p.id] = v;
+            renderGallery();
+          };
+          cropBar.appendChild(chip);
+        });
+        body.appendChild(cropBar);
+
+        const acts = document.createElement('div');
+        acts.className = 'card-actions';
+        const goodBtn = document.createElement('button');
+        goodBtn.className = 'vote-btn good' + (p.vote === 'good' ? ' active' : '');
+        goodBtn.textContent = '👍 Good';
+        goodBtn.onclick = () => sendVote(p, 'good');
+
+        const badBtn = document.createElement('button');
+        badBtn.className = 'vote-btn bad' + (p.vote === 'bad' ? ' active' : '');
+        badBtn.textContent = '👎 Bad';
+        badBtn.onclick = () => sendVote(p, 'bad');
+
+        const grpBtn = document.createElement('button');
+        grpBtn.className = 'vote-btn';
+        grpBtn.textContent = g.members.length > 1 ? `Group (${g.members.length})` : 'Details';
+        grpBtn.onclick = () => {
+          state.openGroupId = state.openGroupId === g.id ? null : g.id;
+          renderDrawer();
+        };
+
+        acts.append(goodBtn, badBtn, grpBtn);
+        body.appendChild(acts);
+        card.appendChild(body);
+        gal.appendChild(card);
+      });
+
+      renderDrawer();
+    }
+
+    function renderDrawer() {
+      const host = document.getElementById('drawerHost');
+      const g = (state.runData?.groups || []).find(x => x.id === state.openGroupId);
+      if (!g) { host.innerHTML = ''; return; }
+      const cards = g.members.map(m => {
+        const crop = state.selectedCrops[m.id] || 'Original (Full)';
+        const sug = (m.crop_suggestions || []).join(' · ') || 'Original (Full)';
+        const imp = (m.improvement_areas || []).slice(0, 2).join('; ') || 'Looks clean';
+        return `<div class="card">
+          ${makeImgStage(m, crop)}
+          <div class="card-body">
+            <div class="scores"><span>Score <strong>${Math.round(m.overall)}</strong></span><span>→ <strong>${Math.round(m.potential)}</strong></span></div>
+            <div style="font-size:11px;color:var(--muted)"><b>Suggested:</b> ${sug}</div>
+            <div style="font-size:11px;color:var(--muted)"><b>Improve:</b> ${imp}</div>
+          </div>
+        </div>`;
+      }).join('');
+      host.innerHTML = `<div class="drawer">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <h3 style="margin:0;font-size:15px">Group · ${g.members.length} photo(s)</h3>
+          <button class="btn" onclick="state.openGroupId=null;renderDrawer()">Close</button>
+        </div>
+        <div class="drawer-grid">${cards}</div>
+      </div>`;
+    }
+
+    async function sendVote(p, vote) {
+      const res = await api('/api/feedback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          photo_id: p.id,
+          vote,
+          tags: vote === 'good' ? ['good_shot'] : ['weak_shot'],
+          preferred_styles: vote === 'good' ? (p.recommended_styles || []).slice(0, 3) : [],
+        }),
+      });
+      p.vote = vote;
+      renderFeedbackSummary(res.summary);
+      renderGallery();
+    }
+
+    async function selectRun(name) {
+      state.activeRun = name;
+      state.openGroupId = null;
+      renderSidebar();
+      state.runData = await api(`/api/runs/${encodeURIComponent(name)}`);
+      renderStatus();
+      renderGallery();
+    }
+
+    async function refreshRuns() {
+      const res = await api('/api/runs');
+      state.runs = res.runs;
+      renderSidebar();
+      if (!state.activeRun && state.runs.length) {
+        await selectRun(state.runs[0].name);
+      }
+    }
+
+    // Bind controls
+    document.getElementById('threshSlider').oninput = e => {
+      state.threshold = Number(e.target.value);
+      document.getElementById('threshVal').textContent = state.threshold;
+      renderGallery();
+    };
+    document.getElementById('sortSelect').onchange = e => { state.sortBy = e.target.value; renderGallery(); };
+    document.getElementById('gridSelect').onchange = e => { state.cols = Number(e.target.value); renderGallery(); };
+    document.getElementById('compareToggle').onchange = e => { state.compare = e.target.checked; renderGallery(); };
+    document.getElementById('compactToggle').onchange = e => { state.compact = e.target.checked; renderGallery(); };
+
+    document.getElementById('pauseBtn').onclick = async () => {
+      if (!state.activeRun) return;
+      await api(`/api/runs/${encodeURIComponent(state.activeRun)}/pause`, { method: 'POST' });
+      await selectRun(state.activeRun);
+    };
+    document.getElementById('resumeBtn').onclick = async () => {
+      if (!state.activeRun) return;
+      await api(`/api/runs/${encodeURIComponent(state.activeRun)}/resume?provider=${encodeURIComponent(state.provider)}`, { method: 'POST' });
+      await selectRun(state.activeRun);
+    };
+    document.getElementById('rerunBtn').onclick = async () => {
+      if (!state.activeRun) return;
+      const res = await api(`/api/runs/${encodeURIComponent(state.activeRun)}/rerun?provider=${encodeURIComponent(state.provider)}`, { method: 'POST' });
+      await refreshRuns();
+      if (res.run?.name) await selectRun(res.run.name);
+    };
+    document.getElementById('newProjBtn').onclick = async () => {
+      document.getElementById('newProjErr').textContent = '';
+      const res = await api('/api/local-videos');
+      const box = document.getElementById('localVidList');
+      box.innerHTML = (res.videos || []).map(v =>
+        `<label style="display:flex;gap:8px;align-items:center;font-size:12px;color:var(--text)"><input type="checkbox" class="local-vid-cb" value="${v.path.replace(/"/g, '&quot;')}"/> ${v.name} (${v.size_mb} MB)</label>`
+      ).join('') || '<span style="font-size:12px;color:var(--muted)">No local videos found in C:\\vscode</span>';
+      document.getElementById('newModal').classList.add('open');
+    };
+    document.getElementById('closeModalBtn').onclick = () => {
+      document.getElementById('newModal').classList.remove('open');
+    };
+    document.getElementById('startProjBtn').onclick = async () => {
+      const fd = new FormData();
+      fd.append('project_name', document.getElementById('newProjName').value || 'project');
+      fd.append('provider', state.provider);
+      fd.append('custom_style', document.getElementById('newProjCustom').value || '');
+      const locals = [...document.querySelectorAll('.local-vid-cb:checked')].map(el => el.value);
+      fd.append('local_video_paths', JSON.stringify(locals));
+      const files = document.getElementById('newProjFiles').files;
+      for (const f of files) fd.append('files', f);
+      try {
+        const res = await api('/api/runs/new', { method: 'POST', body: fd });
+        document.getElementById('newModal').classList.remove('open');
+        await refreshRuns();
+        if (res.run?.name) await selectRun(res.run.name);
+      } catch (err) {
+        document.getElementById('newProjErr').textContent = err.message || 'Failed to start project.';
+      }
+    };
+    document.getElementById('deleteBtn').onclick = async () => {
+      if (!state.activeRun || !confirm(`Delete ${state.activeRun}?`)) return;
+      await api(`/api/runs/${encodeURIComponent(state.activeRun)}`, { method: 'DELETE' });
+      state.activeRun = null;
+      await refreshRuns();
+    };
+
+    // Boot
+    (async () => {
+      state.meta = await api('/api/meta');
+      renderFeedbackSummary(state.meta.feedback_summary);
+      renderControls();
+      await refreshRuns();
+      setInterval(async () => {
+        if (state.runData?.run?.running && state.activeRun) {
+          state.runData = await api(`/api/runs/${encodeURIComponent(state.activeRun)}`);
+          renderStatus();
+        }
+      }, 2000);
+    })();
+  </script>
+</body>
+</html>

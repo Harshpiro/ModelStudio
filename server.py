@@ -1,0 +1,441 @@
+"""ModelStudio AI — FastAPI backend serving the modern animated web UI.
+
+Run:
+    python server.py
+Then open:
+    http://127.0.0.1:8000
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import shutil
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps
+from pydantic import BaseModel
+
+import ai_pick
+from editing import CROP_VARIANTS, PRESETS, apply_preset
+from export import build_export_zip
+import feedback
+from intelligence import PRIORITY_STYLES, group_similar_photos, normalize_report
+import worker
+
+APP_DIR = Path(__file__).resolve().parent
+OUTPUT_ROOT = APP_DIR / "output"
+WEB_DIR = APP_DIR / "web"
+OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+WEB_DIR.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="ModelStudio AI", version="2.0")
+
+IMAGE_EXTS = worker.IMAGE_EXTS
+
+_IMG_CACHE: dict[tuple[str, int, str, int], bytes] = {}
+
+
+def _load_env_key(var_name: str) -> str:
+    env_val = os.environ.get(var_name, "").strip().strip('"').strip("'")
+    if env_val:
+        return env_val
+    for env_path in (APP_DIR / ".env", APP_DIR.parent / ".env", APP_DIR.parent / "practicezone" / ".env"):
+        if not env_path.is_file():
+            continue
+        try:
+            for line in env_path.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                if k.strip() == var_name:
+                    val = v.strip().strip('"').strip("'")
+                    if val:
+                        os.environ[var_name] = val
+                        return val
+        except Exception:  # noqa: BLE001
+            continue
+    return ""
+
+
+def _resolve_run(run_name: str) -> Path:
+    d = (OUTPUT_ROOT / run_name).resolve()
+    if d.parent != OUTPUT_ROOT.resolve() or not d.is_dir():
+        raise HTTPException(status_code=404, detail="Project not found")
+    return d
+
+
+def _format_label(run_dir: Path) -> str:
+    m = re.match(r"^(\d+)_(\d{4}-\d{2}-\d{2})_(\d{2}-\d{2})_(.+)$", run_dir.name)
+    if m:
+        num, date_s, time_s, label = m.groups()
+        try:
+            when = datetime.strptime(f"{date_s}_{time_s}", "%Y-%m-%d_%H-%M").strftime("%d %b, %H:%M")
+        except ValueError:
+            when = f"{date_s} {time_s.replace('-', ':')}"
+        return f"#{num} · {when} · {label}"
+    return run_dir.name
+
+
+def _run_summary(run_dir: Path) -> dict[str, Any]:
+    st_data = worker.read_status(run_dir)
+    running = worker.is_running(run_dir)
+    state = "running" if running else (
+        "paused" if st_data.get("state") in ("paused", "running") else st_data.get("state", "done")
+    )
+    ranked_dir = run_dir / "ranked"
+    ranked_count = len(list(ranked_dir.glob("*.jpg"))) if ranked_dir.exists() else 0
+    return {
+        "name": run_dir.name,
+        "label": _format_label(run_dir),
+        "state": state,
+        "running": running,
+        "ranked_count": ranked_count,
+        "progress": float(st_data.get("progress", 0.0)),
+        "headline": st_data.get("headline", ""),
+        "detail": st_data.get("detail", ""),
+        "error": st_data.get("error", ""),
+    }
+
+
+def _dhash_str(img: Image.Image) -> str:
+    g = list(img.convert("L").resize((9, 8)).getdata())
+    bits = [g[r * 9 + c] > g[r * 9 + c + 1] for r in range(8) for c in range(8)]
+    return "".join("1" if b else "0" for b in bits)
+
+
+def _hamming(a: str, b: str) -> int:
+    return sum(x != y for x, y in zip(a, b))
+
+
+def _load_photos(run_dir: Path) -> list[dict[str, Any]]:
+    idir = run_dir / "_internal"
+    extracted_dir = idir / "extracted"
+    if not extracted_dir.exists():
+        return []
+    cache_path = idir / "analysis_cache.json"
+    reports: dict[str, dict] = {}
+    if cache_path.exists():
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(data.get("reports"), dict):
+                reports = data["reports"]
+        except Exception:  # noqa: BLE001
+            pass
+
+    vote_map = feedback.get_vote_map()
+    items: list[dict[str, Any]] = []
+    for p in sorted(extracted_dir.iterdir()):
+        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+            continue
+        ckey = worker.photo_cache_key(p.name)
+        rep = reports.get(ckey) or reports.get(p.name)
+        if not isinstance(rep, dict):
+            continue
+        try:
+            with Image.open(p) as im:
+                im_rgb = ImageOps.exif_transpose(im).convert("RGB")
+                h = _dhash_str(im_rgb)
+        except Exception:  # noqa: BLE001
+            h = "0" * 64
+        norm = normalize_report(rep)
+        items.append({
+            "id": p.stem,
+            "name": p.name,
+            **norm,
+            "hash": h,
+            "vote": (vote_map.get(p.stem) or {}).get("vote"),
+        })
+    return items
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return FileResponse(WEB_DIR / "index.html")
+
+
+@app.get("/api/meta")
+def meta():
+    return {
+        "presets": PRESETS,
+        "styles": PRIORITY_STYLES,
+        "crop_variants": CROP_VARIANTS,
+        "providers": [
+            {"id": k, "label": v["label"]}
+            for k, v in ai_pick.PROVIDERS.items()
+        ],
+        "feedback_summary": feedback.build_summary(),
+    }
+
+
+@app.get("/api/runs")
+def list_runs():
+    runs = sorted(
+        (d for d in OUTPUT_ROOT.iterdir() if d.is_dir() and re.match(r"^\d+_", d.name)),
+        key=lambda d: d.name,
+        reverse=True,
+    )
+    return {"runs": [_run_summary(d) for d in runs]}
+
+
+@app.get("/api/runs/{run_name}")
+def get_run(run_name: str):
+    run_dir = _resolve_run(run_name)
+    photos = _load_photos(run_dir)
+    # Multi-stage grouping facade (dHash now; embeddings ready in similarity_engine)
+    groups = group_similar_photos(photos, max_hamming=10)
+    ordered = sorted(photos, key=lambda x: -x["overall"])
+    return {
+        "run": _run_summary(run_dir),
+        "photos": ordered,
+        "groups": groups,
+    }
+
+
+@app.get("/api/image/{run_name}/{filename}")
+def get_image(
+    run_name: str,
+    filename: str,
+    preset: str = Query("Original"),
+    max_size: int = Query(900, ge=200, le=2000),
+):
+    run_dir = _resolve_run(run_name)
+    img_path = (run_dir / "_internal" / "extracted" / filename).resolve()
+    if not img_path.is_file() or run_dir.resolve() not in img_path.parents:
+        raise HTTPException(status_code=404, detail="Image not found")
+    mtime = img_path.stat().st_mtime_ns
+    key = (str(img_path), mtime, preset, max_size)
+    cached = _IMG_CACHE.get(key)
+    if cached is not None:
+        return Response(content=cached, media_type="image/jpeg")
+
+    with Image.open(img_path) as im:
+        out = ImageOps.exif_transpose(im).convert("RGB")
+        out.thumbnail((max_size, max_size), Image.LANCZOS)
+        if preset and preset != "Original":
+            out = apply_preset(out, preset)
+        buf = io.BytesIO()
+        out.save(buf, "JPEG", quality=86)
+        raw = buf.getvalue()
+    if len(_IMG_CACHE) > 250:
+        _IMG_CACHE.clear()
+    _IMG_CACHE[key] = raw
+    return Response(content=raw, media_type="image/jpeg")
+
+
+class FeedbackBody(BaseModel):
+    photo_id: str
+    vote: str
+    tags: list[str] = []
+    preferred_styles: list[str] = []
+
+
+@app.post("/api/feedback")
+def post_feedback(body: FeedbackBody):
+    entry = feedback.record_vote(
+        body.photo_id,
+        body.vote,
+        tags=body.tags,
+        preferred_styles=body.preferred_styles,
+    )
+    return {"saved": entry, "summary": feedback.build_summary()}
+
+
+@app.post("/api/runs/{run_name}/pause")
+def pause_run(run_name: str):
+    run_dir = _resolve_run(run_name)
+    active = worker.pause_project(run_dir)
+    return {"paused": True, "was_active": active}
+
+
+@app.post("/api/runs/{run_name}/resume")
+def resume_run(run_name: str, provider: str = Query("gemini")):
+    run_dir = _resolve_run(run_name)
+    prov = provider if provider in ai_pick.PROVIDERS else "gemini"
+    env_var = ai_pick.PROVIDERS[prov]["env_var"]
+    api_key = _load_env_key(env_var)
+    if not api_key:
+        raise HTTPException(status_code=400, detail=f"Missing {env_var} in .env")
+    worker.start_project(
+        run_dir,
+        api_key,
+        provider=prov,
+        usage_path=OUTPUT_ROOT / f"{prov}_usage.json",
+        auto_switch=True,
+        fallback_keys={
+            "gemini": _load_env_key("GEMINI_API_KEY"),
+            "gemini_flash": _load_env_key("GEMINI_API_KEY"),
+            "groq": _load_env_key("GROQ_API_KEY"),
+        },
+    )
+    return {"started": True, "provider": prov}
+
+
+@app.get("/api/local-videos")
+def local_videos():
+    vids = []
+    seen: set[str] = set()
+    for folder in (APP_DIR, APP_DIR.parent):
+        if not folder.is_dir():
+            continue
+        for p in sorted(folder.iterdir()):
+            if p.is_file() and p.suffix.lower() in worker.VIDEO_EXTS and p.name not in seen:
+                seen.add(p.name)
+                vids.append({
+                    "name": p.name,
+                    "path": str(p),
+                    "size_mb": round(p.stat().st_size / (1024 * 1024), 1),
+                })
+    return {"videos": vids}
+
+
+def _next_run_dir(project_name: str) -> Path:
+    OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+    nums: list[int] = []
+    for d in OUTPUT_ROOT.iterdir():
+        if d.is_dir():
+            m = re.match(r"^(\d+)_", d.name)
+            if m:
+                nums.append(int(m.group(1)))
+    nxt = (max(nums) + 1) if nums else 1
+    ts = datetime.now().strftime("%Y-%m-%d_%H-%M")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(project_name).stem).strip("._-") or "project"
+    candidate = OUTPUT_ROOT / f"{nxt:02d}_{ts}_{slug}"
+    while candidate.exists():
+        nxt += 1
+        candidate = OUTPUT_ROOT / f"{nxt:02d}_{ts}_{slug}"
+    return candidate
+
+
+@app.post("/api/runs/new")
+async def create_new_run(
+    project_name: str = Form("project"),
+    provider: str = Form("gemini"),
+    custom_style: str = Form(""),
+    local_video_paths: str = Form("[]"),
+    files: list[UploadFile] = File(default=[]),
+):
+    prov = provider if provider in ai_pick.PROVIDERS else "gemini"
+    env_var = ai_pick.PROVIDERS[prov]["env_var"]
+    api_key = _load_env_key(env_var)
+    if not api_key:
+        raise HTTPException(status_code=400, detail=f"Missing {env_var} in .env")
+
+    try:
+        chosen_local = json.loads(local_video_paths) if local_video_paths else []
+    except Exception:  # noqa: BLE001
+        chosen_local = []
+
+    if not files and not chosen_local:
+        raise HTTPException(status_code=400, detail="Please upload at least one photo/video or select a local video.")
+
+    run_dir = _next_run_dir(project_name or "project")
+    idir = run_dir / "_internal"
+    source_dir = idir / "source"
+    extracted_dir = idir / "extracted"
+    source_dir.mkdir(parents=True, exist_ok=True)
+    extracted_dir.mkdir(parents=True, exist_ok=True)
+
+    for f in files:
+        if not f.filename:
+            continue
+        dest = source_dir / Path(f.filename).name
+        raw = await f.read()
+        dest.write_bytes(raw)
+        if dest.suffix.lower() in IMAGE_EXTS:
+            (extracted_dir / dest.name).write_bytes(raw)
+
+    manifest = {
+        "project_name": project_name,
+        "local_videos": [str(p) for p in chosen_local],
+        "custom_style": custom_style.strip(),
+        "weights": {},
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    (idir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    worker.start_project(
+        run_dir,
+        api_key,
+        provider=prov,
+        custom=custom_style.strip(),
+        usage_path=OUTPUT_ROOT / f"{prov}_usage.json",
+        local_videos=[str(p) for p in chosen_local],
+        auto_switch=True,
+        fallback_keys={
+            "gemini": _load_env_key("GEMINI_API_KEY"),
+            "gemini_flash": _load_env_key("GEMINI_API_KEY"),
+            "groq": _load_env_key("GROQ_API_KEY"),
+        },
+    )
+    return {"created": True, "run": _run_summary(run_dir)}
+
+
+@app.post("/api/runs/{run_name}/rerun")
+def rerun_project(run_name: str, provider: str = Query("gemini")):
+    run_dir = _resolve_run(run_name)
+    prov = provider if provider in ai_pick.PROVIDERS else "gemini"
+    env_var = ai_pick.PROVIDERS[prov]["env_var"]
+    api_key = _load_env_key(env_var)
+    if not api_key:
+        raise HTTPException(status_code=400, detail=f"Missing {env_var} in .env")
+
+    videos = worker._discover_videos(run_dir)
+    base = re.sub(r"^\d+_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}_", "", run_dir.name)
+    new_dir = _next_run_dir(f"{base}_{prov}")
+    new_idir = new_dir / "_internal"
+    (new_idir / "extracted").mkdir(parents=True, exist_ok=True)
+    (new_idir / "source").mkdir(parents=True, exist_ok=True)
+    old_source = run_dir / "_internal" / "source"
+    if old_source.exists():
+        for f in old_source.iterdir():
+            if f.is_file() and f.suffix.lower() in IMAGE_EXTS:
+                (new_idir / "extracted" / f.name).write_bytes(f.read_bytes())
+
+    manifest = {
+        "project_name": f"{base}_{prov}",
+        "local_videos": [str(v) for v in videos],
+        "custom_style": "",
+        "weights": {},
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    (new_idir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    worker.start_project(
+        new_dir,
+        api_key,
+        provider=prov,
+        usage_path=OUTPUT_ROOT / f"{prov}_usage.json",
+        local_videos=[str(v) for v in videos],
+        auto_switch=True,
+        fallback_keys={
+            "gemini": _load_env_key("GEMINI_API_KEY"),
+            "gemini_flash": _load_env_key("GEMINI_API_KEY"),
+            "groq": _load_env_key("GROQ_API_KEY"),
+        },
+    )
+    return {"started": True, "run": _run_summary(new_dir)}
+
+
+@app.delete("/api/runs/{run_name}")
+def delete_run(run_name: str):
+    run_dir = _resolve_run(run_name)
+    if worker.is_running(run_dir):
+        raise HTTPException(status_code=409, detail="Pause the project before deleting.")
+    shutil.rmtree(run_dir, ignore_errors=True)
+    return {"deleted": run_name}
+
+
+app.mount("/web", StaticFiles(directory=str(WEB_DIR)), name="web")
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("server:app", host="127.0.0.1", port=8000, reload=False)

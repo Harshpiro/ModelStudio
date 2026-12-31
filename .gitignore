@@ -1,0 +1,26 @@
+# Secrets & environment
+.env
+*.env
+!.env.example
+
+# Generated outputs & personal vote data
+output/
+feedback/feedback.json
+
+# Large binary models
+_models/*.task
+_models/*.onnx
+_models/*.pt
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Editor / OS junk
+.vscode/
+.DS_Store
+Thumbs.db
