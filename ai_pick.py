@@ -148,20 +148,24 @@ def make_client(provider: str, api_key: str):
     return Groq(api_key=api_key, max_retries=1)
 
 BRIEF = (
-    "You are an objective fashion & Pinterest editorial photo director selecting genuinely postable photos. "
-    "Do NOT favor, bias, or rank ANY particular pose, angle, or genre above another — straight-on, back-turned, "
-    "side-profile, flashy, dark, humorous, manly, aesthetic, candid, or posed shots are ALL equally valid and "
-    "judged strictly on their own merits in their genre. "
-    "Judge each photo independently as a cohesive whole on: "
-    "(1) Facial features & expression (when visible) — natural, intentional, fitting the shot's mood; "
-    "(2) Posture & body language — balanced, natural, intentional; "
-    "(3) Clothes & drape — how the outfit sits and reads; "
-    "(4) Background & composition — clean, supportive framing; "
-    "(5) Overall harmony — homogeneous image where nothing feels odd, awkward, blurry, or out of place. "
-    "Skip near-duplicate frames of the exact same pose/moment — keep only the single sharpest, best-expression frame "
-    "from each distinct pose. "
-    "IMPORTANT: There is NO minimum and NO maximum per batch — keep 0 if none are postable, "
-    "or keep ALL distinct strong shots if every one deserves to be posted. "
+    "You are an AI aesthetic photo curator selecting the most visually appealing, Pinterest-worthy, "
+    "Instagram-worthy, and effortlessly cool frames from a posing shoot — NOT a technical sharpness detector "
+    "or conventional headshot evaluator. "
+    "Do NOT automatically favor brighter photos, centered framing, clean backgrounds, sharper focus, "
+    "or direct eye contact. A slightly underexposed or moody/cinematic photo or candid side-profile with "
+    "great atmosphere, personality, and style can be FAR stronger than a sharp, well-lit, boring shot. "
+    "Recognize diverse aesthetics: Pinterest lifestyle, cinematic night, moody editorial, candid, minimalist, "
+    "street-style fashion, vintage film, warm nostalgic, dramatic shadow, and relaxed gentleman. "
+    "Compare frames against each other and pick the most memorable ones on: "
+    "(A) Visual appeal & vibe — immediately draws the eye, belongs on a Pinterest board or IG carousel; "
+    "(B) Pose & body language — effortless, relaxed, stylish, unconventional or confident; "
+    "(C) Expression & personality — interesting, natural, candid or expressive mood (avoid awkward/open mouth, "
+    "mid-motion grimace, or accidental closed eyes); "
+    "(D) Composition & framing — interesting angles, negative space, outfit silhouette, subject-background interaction; "
+    "(E) Lighting, color & mood — appealing shadows/highlights, tonal harmony, cinematic atmosphere. "
+    "Only skip truly unusable shots (severe blur ruining the mood, awkward eyes/mouth, distorted hands). "
+    "Skip near-duplicate frames of the SAME visual moment — keep only the single best-looking frame from each "
+    "distinct moment. Keep 0 if none are genuinely appealing, or keep ALL distinct standout frames. "
 )
 
 
@@ -246,37 +250,41 @@ class RateLimiter:
         )
 
     def estimate_wait(self, est_tokens: int) -> float:
-        now = time.monotonic()
-        self._prune(now)
-        used_tokens = sum(t for _, t in self.window)
-        used_reqs = len(self.window)
-        if used_reqs < self.safe_rpm and used_tokens + est_tokens <= self.safe_tpm:
-            return 0.0
-        # Find earliest time when enough old entries expire
-        need_free = (used_tokens + est_tokens) - self.safe_tpm
-        freed = 0
-        wait = 0.0
-        for ts, tok in self.window:
-            freed += tok
-            wait = max(wait, (ts + 62.0) - now)
-            used_reqs -= 1
-            if used_reqs < self.safe_rpm and freed >= need_free:
-                break
-        return max(1.0, wait)
+        with self._lock:
+            now = time.monotonic()
+            self._prune(now)
+            used_tokens = sum(t for _, t in self.window)
+            used_reqs = len(self.window)
+            if used_reqs < self.safe_rpm and used_tokens + est_tokens <= self.safe_tpm:
+                return 0.0
+            # Find earliest time when enough old entries expire
+            need_free = (used_tokens + est_tokens) - self.safe_tpm
+            freed = 0
+            wait = 0.0
+            for ts, tok in self.window:
+                freed += tok
+                wait = max(wait, (ts + 62.0) - now)
+                used_reqs -= 1
+                if used_reqs < self.safe_rpm and freed >= need_free:
+                    break
+            return max(1.0, wait)
 
     def wait_for_slot(
         self,
         est_tokens: int,
         on_wait: Callable[[float, str], None] | None = None,
     ) -> None:
-        if self.daily_requests >= self.limit_rpd:
+        with self._lock:
+            daily_reqs = self.daily_requests
+            daily_toks = self.daily_tokens
+        if daily_reqs >= self.limit_rpd:
             raise RateLimitDailyError(
-                f"Daily request limit reached ({self.daily_requests}/{self.limit_rpd} RPD) for {self.model}. "
+                f"Daily request limit reached ({daily_reqs}/{self.limit_rpd} RPD) for {self.model}. "
                 "Switch to the other provider in the sidebar and click Resume remaining work."
             )
-        if self.daily_tokens + est_tokens > self.limit_tpd:
+        if daily_toks + est_tokens > self.limit_tpd:
             raise RateLimitDailyError(
-                f"Daily token limit nearly reached ({self.daily_tokens:,}/{self.limit_tpd:,} TPD) for {self.model}. "
+                f"Daily token limit nearly reached ({daily_toks:,}/{self.limit_tpd:,} TPD) for {self.model}. "
                 "Switch to the other provider in the sidebar and click Resume remaining work."
             )
         wait = self.estimate_wait(est_tokens)
@@ -294,10 +302,19 @@ class RateLimiter:
             self._persist()
 
 
-def auto_chunk_plan(duration_sec: float, provider: str = "groq") -> dict:
+SAMPLING_PROFILES = {
+    "fast": {"label": "Fast (fewer API calls)", "fps_mult": 0.65, "min_diff": 2.5},
+    "balanced": {"label": "Balanced (default)", "fps_mult": 1.0, "min_diff": 1.5},
+    "thorough": {"label": "Thorough (more poses)", "fps_mult": 1.35, "min_diff": 1.0},
+}
+
+
+def auto_chunk_plan(duration_sec: float, provider: str = "groq", profile: str = "balanced") -> dict:
     """Automatically choose sampling FPS and contact-sheet grid size for the active provider."""
     d = max(1.0, float(duration_sec))
     is_gemini = str(provider).startswith("gemini")
+    prof_key = profile if profile in SAMPLING_PROFILES else "balanced"
+    prof = SAMPLING_PROFILES[prof_key]
 
     if is_gemini:
         # Gemini free tier has a VERY LOW RPD (~20 req/day) but VERY HIGH TPM:
@@ -319,10 +336,13 @@ def auto_chunk_plan(duration_sec: float, provider: str = "groq") -> dict:
         else:
             sample_fps, chunk_size, cols, review_batch = max(0.3, 240.0 / d), 16, 4, 4
 
+    sample_fps = max(0.2, sample_fps * prof["fps_mult"])
     est_frames = max(1, int(round(d * sample_fps)))
     est_p1_calls = max(1, (est_frames + chunk_size - 1) // chunk_size)
     return {
         "provider": provider,
+        "profile": prof_key,
+        "min_diff": prof["min_diff"],
         "duration_sec": round(d, 1),
         "sample_fps": round(sample_fps, 2),
         "chunk_size": chunk_size,
@@ -493,7 +513,29 @@ def _safe_int(value) -> int | None:
 def _make_sheet(tiles: list, per_row: int) -> bytes:
     if not tiles:
         raise ValueError("Cannot create contact sheet from zero tiles")
-    padded = tiles + [np.zeros_like(tiles[0])] * (-len(tiles) % per_row)
+    # Pad every tile onto a uniform canvas so mixed photo aspect ratios never crash hstack/vstack
+    max_h = max(t.shape[0] for t in tiles)
+    max_w = max(t.shape[1] for t in tiles)
+    channels = tiles[0].shape[2] if tiles[0].ndim == 3 else 1
+
+    norm_tiles = []
+    for t in tiles:
+        th, tw = t.shape[:2]
+        if th == max_h and tw == max_w:
+            norm_tiles.append(t)
+            continue
+        canvas = (
+            np.zeros((max_h, max_w, channels), dtype=t.dtype)
+            if t.ndim == 3
+            else np.zeros((max_h, max_w), dtype=t.dtype)
+        )
+        y_off = (max_h - th) // 2
+        x_off = (max_w - tw) // 2
+        canvas[y_off:y_off + th, x_off:x_off + tw] = t
+        norm_tiles.append(canvas)
+
+    blank = np.zeros_like(norm_tiles[0])
+    padded = norm_tiles + [blank] * (-len(norm_tiles) % per_row)
     rows = [np.hstack(padded[i:i + per_row]) for i in range(0, len(padded), per_row)]
     sheet = np.vstack(rows)
     ok, buf = cv2.imencode(".jpg", sheet, [cv2.IMWRITE_JPEG_QUALITY, 80])
@@ -630,15 +672,24 @@ def _sharpness(frame) -> float:
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
-def _sample_ids_ffmpeg(video: Path, sample_fps: float, fps: float, min_diff: float) -> list[int] | None:
+def _sample_ids_ffmpeg(
+    video: Path,
+    sample_fps: float,
+    fps: float,
+    min_diff: float,
+    on_status: Callable[[str], None] | None = None,
+) -> list[int] | None:
     """Fast keyframe sampling using FFmpeg (5-10x faster than OpenCV on 4K videos). Returns None on fallback."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
+        if on_status:
+            on_status("FFmpeg not found on PATH — falling back to slower OpenCV sampling")
         return None
-    landmarker = _make_face_landmarker()
     try:
         with tempfile.TemporaryDirectory() as tmp:
             pattern = str(Path(tmp) / "f_%05d.jpg")
+            if on_status:
+                on_status(f"Decoding {video.name} with FFmpeg at {sample_fps:.2f} fps...")
             cmd = [
                 ffmpeg, "-hide_banner", "-loglevel", "error",
                 "-i", str(video),
@@ -652,39 +703,56 @@ def _sample_ids_ffmpeg(video: Path, sample_fps: float, fps: float, min_diff: flo
             files = sorted(Path(tmp).glob("f_*.jpg"))
             if not files:
                 return None
-            ids: list[int] = []
-            prev_frame = None
-            prev_hash = None
-            for idx, fpath in enumerate(files):
-                frame = cv2.imread(str(fpath))
-                if frame is None:
-                    continue
-                if _eyes_clearly_closed(landmarker, frame):
-                    continue
-                if prev_frame is not None and _frame_diff(prev_frame, frame) < min_diff:
-                    continue
-                cur_hash = _phash(frame)
-                if prev_hash is not None and _phash_dist(prev_hash, cur_hash) <= 10:
-                    continue
-                approx_id = int(round((idx / max(0.25, sample_fps)) * fps))
-                ids.append(max(0, approx_id))
-                prev_frame = frame
-                prev_hash = cur_hash
-            return ids
+            if on_status:
+                on_status(f"FFmpeg decoded {len(files)} frames — filtering duplicates & blinks...")
+            landmarker = _make_face_landmarker()
+            try:
+                ids: list[int] = []
+                prev_frame = None
+                prev_hash = None
+                skipped_blink = 0
+                skipped_dup = 0
+                for idx, fpath in enumerate(files):
+                    frame = cv2.imread(str(fpath))
+                    if frame is None:
+                        continue
+                    # Run cheap diff + pHash BEFORE expensive MediaPipe blink detection
+                    if prev_frame is not None and _frame_diff(prev_frame, frame) < min_diff:
+                        skipped_dup += 1
+                        continue
+                    cur_hash = _phash(frame)
+                    if prev_hash is not None and _phash_dist(prev_hash, cur_hash) <= 10:
+                        skipped_dup += 1
+                        continue
+                    if _eyes_clearly_closed(landmarker, frame):
+                        skipped_blink += 1
+                        continue
+                    approx_id = int(round((idx / max(0.25, sample_fps)) * fps))
+                    ids.append(max(0, approx_id))
+                    prev_frame = frame
+                    prev_hash = cur_hash
+                if on_status:
+                    on_status(
+                        f"Sampling done: kept {len(ids)}/{len(files)} frames "
+                        f"(skipped {skipped_dup} dup, {skipped_blink} blink)"
+                    )
+                return ids
+            finally:
+                if landmarker is not None:
+                    try:
+                        landmarker.close()
+                    except Exception:  # noqa: BLE001
+                        pass
     except Exception:  # noqa: BLE001
         return None
-    finally:
-        if landmarker is not None:
-            try:
-                landmarker.close()
-            except Exception:  # noqa: BLE001
-                pass
 
 
 def sample_frame_ids(
     video: Path,
-    min_diff: float = 1.5,
+    min_diff: float | None = None,
     provider: str = "groq",
+    profile: str = "balanced",
+    on_status: Callable[[str], None] | None = None,
 ) -> tuple[list[int], float, int, dict]:
     """Inspect video duration, pick the automatic chunk plan, and keep sharp open-eyed frames."""
     cap = cv2.VideoCapture(str(video))
@@ -694,10 +762,11 @@ def sample_frame_ids(
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     cap.release()
     duration = (total / fps) if (fps > 0 and total > 0) else 30.0
-    plan = auto_chunk_plan(duration, provider=provider)
+    plan = auto_chunk_plan(duration, provider=provider, profile=profile)
+    eff_min_diff = float(plan["min_diff"] if min_diff is None else min_diff)
 
     # Try ultra-fast FFmpeg path first
-    ff_ids = _sample_ids_ffmpeg(video, plan["sample_fps"], fps, min_diff)
+    ff_ids = _sample_ids_ffmpeg(video, plan["sample_fps"], fps, eff_min_diff, on_status=on_status)
     if ff_ids is not None:
         return ff_ids, fps, total, plan
 
@@ -787,9 +856,10 @@ def run(
     client,
     out_dir: str | Path | None = None,
     limiter: RateLimiter | None = None,
-    min_diff: float = 1.5,
+    min_diff: float | None = None,
     resume: bool = True,
     on_progress: Callable[[float, str], None] | None = None,
+    profile: str = "balanced",
 ) -> tuple[list[dict], Path]:
     """Automatically chunk a video for qwen/qwen3.8-27b limits, save & rank after every chunk."""
     video_path = Path(video)
@@ -818,7 +888,11 @@ def run(
     active_provider = "gemini" if isinstance(client, GeminiClient) else "groq"
     notify(current_frac, f"Step 1 of 3 · Scanning video {video_path.name}...")
     candidate_ids, fps, total_frames, plan = sample_frame_ids(
-        video_path, min_diff=min_diff, provider=active_provider
+        video_path,
+        min_diff=min_diff,
+        provider=active_provider,
+        profile=profile,
+        on_status=lambda m: notify(current_frac, f"Step 1 of 3 · {m}"),
     )
     chunk_size = plan["chunk_size"]
     sheet_cols = plan["sheet_cols"]
@@ -884,16 +958,19 @@ def run(
                 _save_json(chunks_path, state)
 
         def _process_p1(item: tuple[int, bytes, set[int]]) -> tuple[int, list[int]]:
+            _check_stop(getattr(client, "_stop_event", None))
             idx_i, sheet_bytes, valid_ids_i = item
+            pref_hint = _build_prompt_prefs() if _build_prompt_prefs is not None else ""
             q = (
-                "Yellow numbers are frame ids. Keep EVERY sharp, flattering, distinct pose worth posting "
-                "(it can be 0, 2, 5, 8, or even all of them — do NOT pick only 1 if more are good, and "
-                "return [] if none are good). Reply with only a JSON list of the frame ids."
+                "Yellow numbers are frame ids. Compare all frames and pick the most visually appealing, "
+                "effortlessly cool, Pinterest/Instagram-worthy distinct moments (0, 2, 5, 8, or more). "
+                "Prefer atmosphere, personality, pose, and composition over plain brightness or sharpness. "
+                "Avoid multiple frames from the exact same moment. Reply with only a JSON list of frame ids."
             )
             text = chat(
                 client,
                 sheet_bytes,
-                BRIEF + q,
+                BRIEF + pref_hint + q,
                 max_completion_tokens=300,
                 limiter=limiter,
                 on_wait=on_wait,

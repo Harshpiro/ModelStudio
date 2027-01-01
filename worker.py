@@ -21,6 +21,12 @@ from PIL import Image, ImageEnhance, ImageOps
 
 import ai_pick
 from intelligence import build_prompt_preferences
+from intelligence.similarity_engine import (
+    dhash_bits,
+    diversity_rank,
+    hamming_distance,
+    photo_fingerprint,
+)
 
 VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".avi", ".webm")
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
@@ -34,6 +40,27 @@ EXTRA = ["Aesthetic", "Attractiveness presentation", "Instagram readiness", "Exp
 _LOCK = threading.Lock()
 _ACTIVE_THREADS: dict[str, threading.Thread] = {}
 _STOP_EVENTS: dict[str, threading.Event] = {}
+
+
+def is_stop_requested(run_dir: Path) -> bool:
+    """Return True if a pause has been requested for this run."""
+    key = str(run_dir.resolve())
+    with _LOCK:
+        ev = _STOP_EVENTS.get(key)
+        return bool(ev is not None and ev.is_set())
+
+
+def wait_for_stop(run_dir: Path, timeout: float = 3.0) -> bool:
+    """Wait briefly for a pausing worker thread to exit. Returns True if stopped."""
+    key = str(run_dir.resolve())
+    with _LOCK:
+        ev = _STOP_EVENTS.get(key)
+        t = _ACTIVE_THREADS.get(key)
+    if ev is not None:
+        ev.set()
+    if t is not None and t.is_alive():
+        t.join(timeout=max(0.1, timeout))
+    return not (t is not None and t.is_alive())
 
 
 def pause_project(run_dir: Path) -> bool:
@@ -50,8 +77,8 @@ def pause_project(run_dir: Path) -> bool:
         run_dir,
         "paused",
         cur.get("progress", 0.0),
-        "Paused by user",
-        "All completed chunks are saved. Switch model in the sidebar if you like, then click Resume.",
+        "Paused by user" if not active else "Pausing — waiting for current step to finish...",
+        "Completed chunks are saved. You can switch models, delete, or click Resume.",
     )
     return active
 
@@ -60,8 +87,47 @@ def internal_dir_of(run_dir: Path) -> Path:
     return run_dir / "_internal"
 
 
+_LOG_LOCK = threading.Lock()
+_LAST_LOG_MSG: dict[str, str] = {}
+
+
 def status_path_of(run_dir: Path) -> Path:
     return internal_dir_of(run_dir) / "status.json"
+
+
+def activity_log_path_of(run_dir: Path) -> Path:
+    return internal_dir_of(run_dir) / "activity.log"
+
+
+def read_activity_log(run_dir: Path, limit: int = 200) -> list[str]:
+    p = activity_log_path_of(run_dir)
+    if not p.exists():
+        return []
+    try:
+        lines = [ln for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        return lines[-max(1, limit):]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def append_activity_log(run_dir: Path, state: str, headline: str, detail: str = "", error: str = "") -> None:
+    msg_core = f"[{state.upper()}] {headline}"
+    if detail:
+        msg_core += f" | {detail}"
+    if error:
+        msg_core += f" | ERROR: {error}"
+    # Collapse per-second rate-limit countdown ticks into one log entry
+    dedup_key = re.sub(r"—\s*\d+s\s+left", "— waiting", msg_core)
+    key = str(run_dir.resolve())
+    with _LOG_LOCK:
+        if _LAST_LOG_MSG.get(key) == dedup_key:
+            return
+        _LAST_LOG_MSG[key] = dedup_key
+        p = activity_log_path_of(run_dir)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%H:%M:%S")
+        with p.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {msg_core}\n")
 
 
 def read_status(run_dir: Path) -> dict:
@@ -100,6 +166,7 @@ def write_status(
         ),
         encoding="utf-8",
     )
+    append_activity_log(run_dir, state, headline, detail=detail, error=error)
 
 
 def is_running(run_dir: Path) -> bool:
@@ -168,37 +235,39 @@ def _analyse_photo(client, img: Image.Image, custom: str, limiter: ai_pick.RateL
     small.thumbnail((1568, 1568))
     names = STYLES + EXTRA + (["Custom"] if custom else [])
     prompt = (
-        "You are a strict, honest fashion & Pinterest editorial photo director. Score THIS photo independently "
-        "as a cohesive whole — do NOT favor or rank ANY particular pose, angle, or genre above another "
-        "(straight-on, back-turned, side-profile, flashy, dark, humorous, manly, aesthetic, candid, or posed "
-        "are all equally valid, judged strictly on their own merits in their genre). "
+        "You are an AI aesthetic photo curator selecting Pinterest-worthy, Instagram-worthy, effortlessly cool "
+        "fashion/lifestyle frames — NOT a technical sharpness detector or headshot evaluator. "
+        "Do NOT rank a photo higher merely because it is brighter, sharper, centered, front-facing, or has a clean background. "
+        "A slightly underexposed, grainy, or moody/cinematic photo or candid side-profile with great atmosphere, "
+        "personality, and style can be FAR stronger than a sharp, well-lit, boring shot. "
         + build_prompt_preferences()
-        + "CALIBRATION (do NOT inflate scores): 85-100 rare standout; 72-84 strong postable; "
-        "55-71 decent/fixable with minor issues; 0-54 weak/unusable. "
-        "Evaluate strictly on: "
-        "(1) Facial features, grooming & expression (when visible) — jawline, beard/mustache, hair texture, "
-        "natural effortless expression. STRICTLY penalize and flag open/talking mouth, awkward mid-motion face, "
-        "goofy/unintentional expression, closed/half-closed eyes, or messy hair ruining the shot; "
-        "(2) Posture, hands & body language — balanced, intentional (penalize blurry/moving/awkward hands); "
-        "(3) Clothes & drape — how the outfit sits and reads; "
-        "(4) Background & composition — clean, supportive framing; "
-        "(5) Overall harmony — homogeneous image where nothing feels odd or out of place. "
-        "Do NOT give extra points to plain back/jacket-only shots. Never suggest changing the person's face or body shape. "
-        "SEPARATE visual quality from aesthetic preference: report technical_quality (0-100 for sharpness, lighting, exposure, focus) "
-        "separately from overall_score and style scores. "
-        "Also report confidence ('high', 'medium', or 'low') and uncertainty_reason ('' if high, otherwise short reason such as "
-        "'partially obscured face', 'dim lighting', or 'motion blur'). "
+        + "CALIBRATION (do NOT inflate scores): 85-100 rare Pinterest/editorial standout; 72-84 strong postable; "
+        "55-71 decent/strong alternative or fixable; 0-54 weak/unusable. "
+        "Evaluate holistically across: "
+        "(A) Visual appeal & vibe — immediately draws the eye, memorable moodboard quality; "
+        "(B) Pose aesthetics — effortless, relaxed, confident, stylish or unconventional body language & hands; "
+        "(C) Expression & personality — interesting, natural, candid mood (penalize awkward/open mouth, mid-motion grimace, accidental closed eyes); "
+        "(D) Composition — interesting framing, negative space, perspective, outfit silhouette, subject-background interaction; "
+        "(E) Lighting, color & mood — appealing shadows/highlights, tonal harmony, cinematic atmosphere; "
+        "(F) Technical quality — safeguard only for genuinely unusable flaws (severe blur ruining mood, distorted hands). "
+        "Never suggest changing the person's face or body shape. "
+        "Identify the single strongest aesthetic_category from: "
+        '["Pinterest lifestyle", "Cinematic night", "Moody editorial", "Candid", "Minimalist", '
+        '"Street-style fashion", "Vintage film", "Warm nostalgic", "Dramatic shadow", "Relaxed gentleman"]. '
+        "SEPARATE objective technical_quality (0-100) from aesthetic_appeal (0-100), overall_score, expression_score, posture_score, composition_score and style scores. "
+        "Personal user preferences must NOT distort objective technical_quality. "
+        "Also report confidence ('high', 'medium', or 'low') and uncertainty_reason ('' if high). "
         f"Score each of these 0-100: {', '.join(names)}. "
         + (f"'Custom' means how well it fits this style: {custom}. " if custom else "")
         + "Also provide: "
-        "- potential_score (0-100): the propagated score this photo could realistically reach if its "
-        "improvement_areas (crop, lighting, expression cleanup, background cleanup) were fixed via editing/AI; "
+        "- potential_score (0-100): score this photo could realistically reach if its improvement_areas were edited; "
         "- crop_suggestions: list of 2-3 flattering crop variant names from "
         '["Original (Full)", "4:5 Head-Safe Top", "4:5 Centered", "1:1 Portrait Square", "Upper-Body Tight"]; '
-        "- rejection_reasons: only for serious faults (blur, moving/blurred hands, accidental closed/mid-blink eyes, "
-        "open/talking mouth or goofy unintentional expression, bad framing, distorted hands/body); otherwise []. "
-        'Reply with only JSON: {"overall_score": 0, "technical_quality": 0, "potential_score": 0, '
-        '"confidence": "high", "uncertainty_reason": "", "scores": {}, "why": "", '
+        "- rejection_reasons: only for genuinely unusable faults (severe blur ruining the shot, accidental closed/mid-blink eyes, "
+        "open/talking mouth or goofy unintentional expression, distorted hands/body); otherwise []. "
+        'Reply with only JSON: {"overall_score": 0, "aesthetic_appeal": 0, "aesthetic_category": "", '
+        '"technical_quality": 0, "expression_score": 0, "posture_score": 0, "composition_score": 0, '
+        '"potential_score": 0, "confidence": "high", "uncertainty_reason": "", "scores": {}, "why": "", '
         '"strengths": [], "improvement_areas": [], "crop_suggestions": [], "recommended_styles": [], '
         '"rejection_reasons": [], "face_center": [0.5, 0.25]}.'
     )
@@ -244,37 +313,40 @@ def _analyse_photos_batch(
     sheet_bytes = ai_pick._make_sheet(tiles, per_row)
     names = STYLES + EXTRA + (["Custom"] if custom else [])
     prompt = (
-        "You are a strict, honest fashion & Pinterest editorial photo director. "
+        "You are an AI aesthetic photo curator selecting Pinterest-worthy, Instagram-worthy, effortlessly cool "
+        "fashion/lifestyle frames — NOT a technical sharpness detector or headshot evaluator. "
         "This contact sheet contains multiple photos numbered with yellow IDs (1, 2, ...). "
-        "Score EACH numbered photo INDEPENDENTLY as a cohesive whole — do NOT favor ANY particular pose, "
-        "angle, or genre above another (straight-on, back-turned, side-profile, flashy, dark, humorous, manly, "
-        "aesthetic, candid, or posed are all equally valid, judged strictly on their own merits in their genre). "
-        "CALIBRATION (do NOT inflate scores): 85-100 rare standout; 72-84 strong postable; "
-        "55-71 decent/fixable with minor issues; 0-54 weak/unusable. "
-        "Be STRICT — past feedback shows ~45% of borderline shots are rejected by the user, "
-        "so do NOT score filler, slightly blurry, awkward-expression, or mid-motion shots >= 72. "
-        "Evaluate strictly on: "
-        "(1) Facial features, grooming & expression (when visible) — jawline, beard/mustache, hair texture, "
-        "natural effortless expression. STRICTLY penalize and flag open/talking mouth, awkward mid-motion face, "
-        "goofy/unintentional expression, closed/half-closed eyes, or messy hair ruining the shot; "
-        "(2) Posture, hands & body language — balanced, intentional (penalize blurry/moving/awkward hands); "
-        "(3) Clothes & drape — how the outfit sits and reads; "
-        "(4) Background & composition — clean, supportive framing; "
-        "(5) Overall harmony — homogeneous image where nothing feels odd or out of place. "
-        "Do NOT give extra points to plain back/jacket-only shots. Never suggest changing the person's face or body shape. "
+        "Do NOT rank a photo higher merely because it is brighter, sharper, centered, front-facing, or has a clean background. "
+        "A slightly underexposed, grainy, or moody/cinematic photo or candid side-profile with great atmosphere, "
+        "personality, and style can be FAR stronger than a sharp, well-lit, boring shot. "
+        "CALIBRATION (do NOT inflate scores): 85-100 rare Pinterest/editorial standout; 72-84 strong postable; "
+        "55-71 decent/strong alternative or fixable; 0-54 weak/unusable. "
+        "Be STRICT — past feedback shows ~45% of borderline shots are rejected, so do NOT score filler or awkward shots >= 72. "
+        "Compare the photos against each other: which has the strongest vibe, personality, effortless composition, and moodboard appeal? "
+        "Evaluate holistically across: "
+        "(A) Visual appeal & vibe; (B) Pose & body language; (C) Expression & personality "
+        "(penalize awkward/open mouth, mid-motion grimace, accidental closed eyes); "
+        "(D) Composition, silhouette & perspective; (E) Lighting, color & mood (cinematic/dark lighting is a plus when tasteful); "
+        "(F) Technical quality as a safeguard only. "
+        "Identify each photo's strongest aesthetic_category from: "
+        '["Pinterest lifestyle", "Cinematic night", "Moody editorial", "Candid", "Minimalist", '
+        '"Street-style fashion", "Vintage film", "Warm nostalgic", "Dramatic shadow", "Relaxed gentleman"]. '
+        "Never suggest changing the person's face or body shape. "
         + build_prompt_preferences()
-        + "SEPARATE visual quality from aesthetic preference: report technical_quality (0-100) separately from overall_score and style scores. "
+        + "SEPARATE objective technical_quality (0-100) from aesthetic_appeal (0-100), overall_score, expression_score, posture_score, composition_score and style scores. "
+        "Personal user preferences must NOT distort objective technical_quality. "
         "Also report confidence ('high', 'medium', or 'low') and uncertainty_reason ('' if high). "
         f"Score each of these 0-100: {', '.join(names)}. "
         + (f"'Custom' means how well it fits this style: {custom}. " if custom else "")
         + "For each photo include: "
-        "potential_score (0-100: propagated score if improvement_areas were fixed via editing/AI), "
+        "potential_score (0-100: score if improvement_areas were edited), "
         'crop_suggestions (2-3 from ["Original (Full)", "4:5 Head-Safe Top", "4:5 Centered", "1:1 Portrait Square", "Upper-Body Tight"]), '
-        "and rejection_reasons (only for serious faults: blur, moving/blurred hands, closed eyes, open/talking mouth, "
-        "goofy expression, bad framing, distorted hands/body; else []). "
+        "and rejection_reasons (only for genuinely unusable faults: severe blur ruining the shot, closed eyes, open/talking mouth, "
+        "goofy expression, distorted hands/body; else []). "
         'Reply with ONLY a JSON list, one object per yellow ID: '
-        '[{"id": 1, "overall_score": 0, "technical_quality": 0, "potential_score": 0, '
-        '"confidence": "high", "uncertainty_reason": "", "scores": {}, "why": "", '
+        '[{"id": 1, "overall_score": 0, "aesthetic_appeal": 0, "aesthetic_category": "", '
+        '"technical_quality": 0, "expression_score": 0, "posture_score": 0, "composition_score": 0, '
+        '"potential_score": 0, "confidence": "high", "uncertainty_reason": "", "scores": {}, "why": "", '
         '"strengths": [], "improvement_areas": [], "crop_suggestions": [], "recommended_styles": [], '
         '"rejection_reasons": [], "face_center": [0.5, 0.25]}].'
     )
@@ -297,6 +369,71 @@ def _analyse_photos_batch(
             item.pop("id", None)
             out[idx_to_key[num]] = item
     return out
+
+
+def _frame_sharpness(img: Image.Image) -> float:
+    """Fast local sharpness score (Laplacian variance) for duplicate tie-breaking."""
+    try:
+        import cv2
+        import numpy as np
+
+        gray = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2GRAY)
+        return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _dedupe_before_step3(
+    pending: list[tuple[str, Path]],
+    all_jpgs: list[Path],
+    cached_reports: dict[str, dict],
+    max_hamming: int = 4,
+) -> tuple[list[tuple[str, Path]], list[str]]:
+    """Drop truly near-identical frames before Step 3 API scoring (keeps sharpest).
+
+    Uses conservative 64-bit dHash Hamming distance (default <= 4 / 64 bits) so
+    only near-identical bursts are skipped and distinct poses are always kept.
+    """
+    if not pending:
+        return [], []
+
+    # Seed anchor hashes from already-scored non-deduped frames so resume stays consistent
+    anchor_hashes: list[tuple[str, str]] = []
+    for p in all_jpgs:
+        ckey = photo_cache_key(p.name)
+        rep = cached_reports.get(ckey) or cached_reports.get(p.name)
+        if not rep or rep.get("deduped_before_step3"):
+            continue
+        try:
+            anchor_hashes.append((ckey, dhash_bits(_load_image(p))))
+        except Exception:  # noqa: BLE001
+            continue
+
+    scored_items: list[tuple[str, Path, str, float]] = []
+    for ckey, img_path in pending:
+        try:
+            im = _load_image(img_path)
+            h = dhash_bits(im)
+            sharp = _frame_sharpness(im)
+        except Exception:  # noqa: BLE001
+            h, sharp = "", 0.0
+        scored_items.append((ckey, img_path, h, sharp))
+
+    # Process sharpest pending frames first so each cluster keeps its sharpest shot
+    kept_pending: list[tuple[str, Path]] = []
+    skipped_keys: list[str] = []
+    for ckey, img_path, h, _sharp in sorted(scored_items, key=lambda x: -x[3]):
+        if h and any(hamming_distance(h, ah) <= max_hamming for _, ah in anchor_hashes):
+            skipped_keys.append(ckey)
+            continue
+        if h:
+            anchor_hashes.append((ckey, h))
+        kept_pending.append((ckey, img_path))
+
+    # Restore original filename order for deterministic batching
+    kept_set = {ck for ck, _ in kept_pending}
+    ordered_kept = [(ck, p) for ck, p in pending if ck in kept_set]
+    return ordered_kept, skipped_keys
 
 
 def _save_outputs_snapshot(run_dir: Path, custom: str, weights: dict[str, int], threshold: int = 70) -> None:
@@ -322,11 +459,13 @@ def _save_outputs_snapshot(run_dir: Path, custom: str, weights: dict[str, int], 
         if report is None:
             continue
         img = _load_image(jpg)
+        fp = photo_fingerprint(img)
         photos.append(
             {
                 "name": jpg.name,
                 "image": img,
-                "hash": _dhash(img),
+                "hash": fp["dhash"],
+                "fingerprint": fp,
                 "report": report,
                 "why": str(report.get("why") or reasons_map.get(ckey) or "").strip(),
             }
@@ -335,25 +474,57 @@ def _save_outputs_snapshot(run_dir: Path, custom: str, weights: dict[str, int], 
     total = sum(weights.values())
     for p in photos:
         r = p["report"]
+        ov = float(r.get("overall_score", 0) or 0)
+        aes = r.get("aesthetic_appeal")
+        aes_val = float(aes) if isinstance(aes, (int, float)) else ov
+        # Aesthetic appeal leads final ranking (65/35 blend with overall when present)
+        curated_base = (0.65 * aes_val + 0.35 * ov) if isinstance(aes, (int, float)) else ov
         p["match"] = (
             sum(r.get("scores", {}).get(s, 0) * w for s, w in weights.items()) / total
             if total
-            else float(r.get("overall_score", 0))
+            else curated_base
         )
 
-    kept = []
-    for p in sorted(photos, key=lambda x: x["match"], reverse=True):
+    # Stage 4: Separate hard-rejected / below-threshold vs qualifying, preserving strong alternatives
+    qualifying = []
+    rejected_or_low = []
+    alt_floor = max(0, threshold - 10)
+    alt_count = 0
+    low_count = 0
+
+    for p in photos:
         r = p["report"]
         why_ex = [str(w) for w in r.get("rejection_reasons", []) if str(w).strip()]
-        if float(r.get("overall_score", 0)) < threshold:
-            why_ex.append(f"Below quality threshold of {threshold}")
-        if not why_ex and any(sum(a != b for a, b in zip(p["hash"], k["hash"])) <= 38 for k in kept):
-            why_ex.append("Near-duplicate of a higher-ranked photo")
-        p["excluded"] = why_ex
+        ov = float(r.get("overall_score", 0) or 0)
+        if not why_ex and ov >= threshold:
+            p["status"] = "selected"
+            qualifying.append(p)
+        elif not why_ex and ov >= alt_floor:
+            p["status"] = "alternate"
+            p["excluded"] = [f"Strong alternative (score {ov:.0f}, below threshold {threshold})"]
+            p["rank"] = None
+            alt_count += 1
+            rejected_or_low.append(p)
+        else:
+            if ov < threshold:
+                why_ex.append(f"Below quality threshold of {threshold}")
+            p["status"] = "excluded"
+            p["excluded"] = why_ex
+            p["rank"] = None
+            low_count += 1
+            rejected_or_low.append(p)
+
+    # Quality-first, diversity-aware ranking across multi-signal fingerprints (dHash + composition + aspect)
+    kept, near_dups = diversity_rank(qualifying, score_key="match", sim_threshold=0.84, penalty_weight=12.0)
+    for rank_i, p in enumerate(kept, 1):
+        p["excluded"] = []
+        p["rank"] = rank_i
+        p["status"] = "selected"
+    for p in near_dups:
+        sim_pct = int(round(float(p.get("max_sim_to_selected", 0.0)) * 100))
+        p["excluded"] = [f"Near-duplicate of a higher-ranked photo ({sim_pct}% visual/composition match)"]
         p["rank"] = None
-        if not why_ex:
-            kept.append(p)
-            p["rank"] = len(kept)
+        p["status"] = "duplicate"
 
     ranked_dir = run_dir / "ranked"
     left_out_dir = idir / "left_out"
@@ -385,6 +556,7 @@ def _save_outputs_snapshot(run_dir: Path, custom: str, weights: dict[str, int], 
             "photo_id": p["name"],
             "final_rank": p["rank"],
             "going_further": not p["excluded"],
+            "selection_status": p.get("status", "selected" if not p["excluded"] else "excluded"),
             "overall_score": overall,
             "potential_score": potential,
             "why": p["why"],
@@ -393,12 +565,20 @@ def _save_outputs_snapshot(run_dir: Path, custom: str, weights: dict[str, int], 
             "strengths": list(r.get("strengths") or []),
             "improvement_areas": list(r.get("improvement_areas") or []),
         }
+        if p.get("max_sim_to_selected") is not None:
+            out["max_sim_to_selected"] = p["max_sim_to_selected"]
         if p["excluded"]:
             out["excluded_because"] = list(p["excluded"])
         return out
 
-    ordered = kept + [p for p in photos if p["excluded"]]
+    ordered = kept + near_dups + rejected_or_low
     (run_dir / "report.json").write_text(json.dumps([clean_entry(p) for p in ordered], indent=2), encoding="utf-8")
+    append_activity_log(
+        run_dir,
+        "running",
+        f"Selection snapshot: kept {len(kept)} ranked, {len(near_dups)} near-dup, {alt_count} strong alt, {low_count} excluded",
+        f"Quality-first diversity ranking (threshold {threshold})",
+    )
 
 
 def _discover_videos(run_dir: Path, extra_videos: list[str] | None = None) -> list[Path]:
@@ -449,6 +629,7 @@ def _run_job_for_provider(
     usage_path: Path,
     stop_event: threading.Event,
     extra_videos: list[str] | None = None,
+    profile: str = "balanced",
 ) -> None:
     cfg = ai_pick.PROVIDERS.get(provider, ai_pick.PROVIDERS["groq"])
     idir = internal_dir_of(run_dir)
@@ -481,22 +662,32 @@ def _run_job_for_provider(
         except Exception:  # noqa: BLE001
             combined_reasons = []
 
-    for v_idx, v_path in enumerate(videos):
-        if stop_event.is_set():
-            raise ai_pick.PausedByUserError("Paused by user.")
-        prefix = f"Video {v_idx + 1} of {total_v} · " if multi_video else ""
+    if multi_video:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        def on_pick_progress(frac: float, msg: str, idx: int = v_idx, pfx: str = prefix) -> None:
-            overall = (idx + frac) / max(1, total_v) * 0.55
-            write_status(
-                run_dir,
-                "running",
-                overall,
-                f"{pfx}{msg}",
-                f"Active model: {cfg['label']} · You can pause or switch projects anytime.",
-            )
+        is_gemini_mv = str(provider).startswith("gemini")
+        vid_workers = min(2, total_v) if is_gemini_mv else 1
+        reasons_lock = threading.Lock()
+        done_v = 0
 
-        if multi_video:
+        def _process_one_video(v_idx: int, v_path: Path) -> None:
+            nonlocal done_v
+            if stop_event.is_set():
+                raise ai_pick.PausedByUserError("Paused by user.")
+            prefix = f"Video {v_idx + 1} of {total_v} · "
+
+            def on_pick_progress(frac: float, msg: str, idx: int = v_idx, pfx: str = prefix) -> None:
+                with reasons_lock:
+                    base_done = done_v
+                overall = min(0.55, (base_done + frac) / max(1, total_v) * 0.55)
+                write_status(
+                    run_dir,
+                    "running",
+                    overall,
+                    f"{pfx}{msg}",
+                    f"Active model: {cfg['label']} · {vid_workers} video worker(s) · Profile: {profile}",
+                )
+
             sub_dir = idir / "videos" / v_path.stem
             picked, _ = ai_pick.run(
                 v_path,
@@ -505,27 +696,53 @@ def _run_job_for_provider(
                 limiter=limiter,
                 resume=True,
                 on_progress=on_pick_progress,
+                profile=profile,
             )
             sub_extracted = sub_dir / "_internal" / "extracted"
-            for p in picked:
-                fname = p.get("filename")
-                if not fname:
-                    continue
-                src = sub_extracted / fname
-                if src.is_file():
-                    dest_name = f"{v_path.stem}__frame{int(p['id'])}.jpg"
-                    shutil.copy2(src, extracted_dir / dest_name)
-                    combined_reasons.append(
-                        {
-                            "key": Path(dest_name).stem,
-                            "id": p["id"],
-                            "score": p.get("score", 0),
-                            "why": p.get("why", ""),
-                            "filename": dest_name,
-                        }
-                    )
-            (idir / "reasons.json").write_text(json.dumps(combined_reasons, indent=2), encoding="utf-8")
-        else:
+            with reasons_lock:
+                for p in picked:
+                    fname = p.get("filename")
+                    if not fname:
+                        continue
+                    src = sub_extracted / fname
+                    if src.is_file():
+                        dest_name = f"{v_path.stem}__frame{int(p['id'])}.jpg"
+                        shutil.copy2(src, extracted_dir / dest_name)
+                        combined_reasons.append(
+                            {
+                                "key": Path(dest_name).stem,
+                                "id": p["id"],
+                                "score": p.get("score", 0),
+                                "why": p.get("why", ""),
+                                "filename": dest_name,
+                            }
+                        )
+                (idir / "reasons.json").write_text(json.dumps(combined_reasons, indent=2), encoding="utf-8")
+                done_v += 1
+
+        with ThreadPoolExecutor(max_workers=vid_workers) as pool:
+            futures = [pool.submit(_process_one_video, i, vp) for i, vp in enumerate(videos)]
+            try:
+                for fut in as_completed(futures):
+                    fut.result()
+            except Exception:
+                for pf in futures:
+                    pf.cancel()
+                raise
+    else:
+        for v_idx, v_path in enumerate(videos):
+            if stop_event.is_set():
+                raise ai_pick.PausedByUserError("Paused by user.")
+
+            def on_pick_progress(frac: float, msg: str) -> None:
+                write_status(
+                    run_dir,
+                    "running",
+                    frac * 0.55,
+                    msg,
+                    f"Active model: {cfg['label']} · Profile: {profile} · You can pause or switch projects anytime.",
+                )
+
             ai_pick.run(
                 v_path,
                 client,
@@ -533,6 +750,7 @@ def _run_job_for_provider(
                 limiter=limiter,
                 resume=True,
                 on_progress=on_pick_progress,
+                profile=profile,
             )
 
     all_jpgs = sorted(p for p in extracted_dir.glob("*") if p.suffix.lower() in IMAGE_EXTS)
@@ -549,37 +767,100 @@ def _run_job_for_provider(
         if ckey not in cached_reports and img_path.name not in cached_reports:
             pending.append((ckey, img_path))
 
+    pending, skipped_dupes = _dedupe_before_step3(pending, all_jpgs, cached_reports, max_hamming=4)
+    if skipped_dupes:
+        for dup_key in skipped_dupes:
+            cached_reports[dup_key] = {
+                "overall_score": 0,
+                "technical_quality": 0,
+                "potential_score": 0,
+                "confidence": "high",
+                "uncertainty_reason": "",
+                "scores": {},
+                "why": "Near-duplicate of a sharper frame (skipped before Step 3 API scoring).",
+                "strengths": [],
+                "improvement_areas": [],
+                "crop_suggestions": [],
+                "recommended_styles": [],
+                "rejection_reasons": ["Near-duplicate of a sharper frame"],
+                "face_center": [0.5, 0.25],
+                "deduped_before_step3": True,
+            }
+        _save_analysis_cache(run_dir, custom, cached_reports)
+        _save_outputs_snapshot(run_dir, custom, weights, threshold=70)
+        write_status(
+            run_dir,
+            "running",
+            0.55,
+            f"Step 3 of 3 · Skipped {len(skipped_dupes)} near-duplicate frame(s) before scoring",
+            f"Active model: {cfg['label']} · Kept sharpest frame in each burst.",
+        )
+
     score_batch_size = 12 if str(provider).startswith("gemini") else 2
     batches = [pending[i:i + score_batch_size] for i in range(0, len(pending), score_batch_size)]
     total_b = max(1, len(batches))
+    is_gemini = str(provider).startswith("gemini")
+    step3_workers = min(3, len(batches)) if (is_gemini and len(batches) > 1) else 1
 
-    for b_idx, batch in enumerate(batches):
-        if stop_event.is_set():
-            raise ai_pick.PausedByUserError("Paused by user.")
-        frac = 0.55 + 0.45 * (b_idx / total_b)
+    if batches:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        def on_wait(_wait_sec: float, msg: str, f_val: float = frac) -> None:
-            write_status(
-                run_dir,
-                "running",
-                f_val,
-                msg,
-                f"Active model: {cfg['label']} · Auto-pacing so requests don't fail.",
-            )
+        cache_lock = threading.Lock()
+        done_batches = 0
+
+        def _score_batch(b_idx: int, batch: list[tuple[str, Path]]) -> tuple[int, dict[str, dict]]:
+            if stop_event.is_set():
+                raise ai_pick.PausedByUserError("Paused by user.")
+
+            def on_wait(_wait_sec: float, msg: str) -> None:
+                with cache_lock:
+                    cur_frac = 0.55 + 0.45 * (done_batches / total_b)
+                write_status(
+                    run_dir,
+                    "running",
+                    cur_frac,
+                    msg,
+                    f"Active model: {cfg['label']} · Auto-pacing so requests don't fail.",
+                )
+
+            loaded = [(ckey, _load_image(img_path)) for ckey, img_path in batch]
+            return b_idx, _analyse_photos_batch(client, loaded, custom, limiter=limiter, on_wait=on_wait)
 
         write_status(
             run_dir,
             "running",
-            frac,
-            f"Step 3 of 3 · Scoring batch {b_idx + 1} of {total_b} ({len(batch)} photos in 1 call)",
+            0.55,
+            f"Step 3 of 3 · Scoring {len(batches)} batch(es) ({step3_workers} parallel, up to {score_batch_size}/call)",
             f"Active model: {cfg['label']}",
         )
-        loaded = [(ckey, _load_image(img_path)) for ckey, img_path in batch]
-        results = _analyse_photos_batch(client, loaded, custom, limiter=limiter, on_wait=on_wait)
-        for ckey, report in results.items():
-            cached_reports[ckey] = report
-        _save_analysis_cache(run_dir, custom, cached_reports)
-        _save_outputs_snapshot(run_dir, custom, weights, threshold=70)
+
+        with ThreadPoolExecutor(max_workers=step3_workers) as pool:
+            futures = {
+                pool.submit(_score_batch, b_idx, batch): (b_idx, len(batch))
+                for b_idx, batch in enumerate(batches)
+            }
+            try:
+                for fut in as_completed(futures):
+                    b_idx, b_len = futures[fut]
+                    _, results = fut.result()
+                    with cache_lock:
+                        for ckey, report in results.items():
+                            cached_reports[ckey] = report
+                        _save_analysis_cache(run_dir, custom, cached_reports)
+                        _save_outputs_snapshot(run_dir, custom, weights, threshold=70)
+                        done_batches += 1
+                        cur_frac = 0.55 + 0.45 * (done_batches / total_b)
+                    write_status(
+                        run_dir,
+                        "running",
+                        cur_frac,
+                        f"Step 3 of 3 · Batch {done_batches} of {total_b} done ({b_len} photos scored)",
+                        f"Active model: {cfg['label']} · {step3_workers} parallel worker(s)",
+                    )
+            except Exception:
+                for pending_fut in futures:
+                    pending_fut.cancel()
+                raise
 
     _save_outputs_snapshot(run_dir, custom, weights, threshold=70)
     write_status(
@@ -602,6 +883,7 @@ def _run_job(
     extra_videos: list[str] | None = None,
     auto_switch: bool = False,
     fallback_keys: dict[str, str] | None = None,
+    profile: str = "balanced",
 ) -> None:
     # Build ordered provider queue: primary first, then other keyed providers if auto_switch is enabled
     candidates: list[tuple[str, str]] = [(provider, api_key)]
@@ -623,6 +905,7 @@ def _run_job(
                 cur_usage,
                 stop_event,
                 extra_videos=extra_videos,
+                profile=profile,
             )
             return
         except ai_pick.PausedByUserError:
@@ -665,7 +948,7 @@ def _run_job(
                     "running",
                     read_status(run_dir).get("progress", 0.05),
                     f"API error — auto-switching to {nxt}...",
-                    "Continuing from saved checkpoint.",
+                    f"Continuing from saved checkpoint. Last error: {last_err}",
                 )
                 continue
             write_status(
@@ -689,6 +972,7 @@ def start_project(
     local_videos: list[str] | None = None,
     auto_switch: bool = False,
     fallback_keys: dict[str, str] | None = None,
+    profile: str = "balanced",
 ) -> bool:
     """Start (or resume) a project in a background thread. Returns False if already running."""
     key = str(run_dir.resolve())
@@ -710,7 +994,7 @@ def start_project(
         )
         t = threading.Thread(
             target=_run_job,
-            args=(run_dir, api_key, provider, custom, dict(weights or {}), usage_path, stop_ev, local_videos, auto_switch, fallback_keys),
+            args=(run_dir, api_key, provider, custom, dict(weights or {}), usage_path, stop_ev, local_videos, auto_switch, fallback_keys, profile),
             daemon=True,
             name=f"modelstudio-{run_dir.name}",
         )

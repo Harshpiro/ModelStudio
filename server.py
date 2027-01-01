@@ -7,6 +7,7 @@ Then open:
 """
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -26,7 +27,12 @@ import ai_pick
 from editing import CROP_VARIANTS, PRESETS, apply_preset
 from export import build_export_zip
 import feedback
-from intelligence import PRIORITY_STYLES, group_similar_photos, normalize_report
+from intelligence import (
+    PRIORITY_STYLES,
+    dhash_bits,
+    group_similar_photos,
+    normalize_report,
+)
 import worker
 
 APP_DIR = Path(__file__).resolve().parent
@@ -40,6 +46,7 @@ app = FastAPI(title="ModelStudio AI", version="2.0")
 IMAGE_EXTS = worker.IMAGE_EXTS
 
 _IMG_CACHE: dict[tuple[str, int, str, int], bytes] = {}
+_DHASH_CACHE: dict[str, dict[str, list[Any]]] = {}
 
 
 def _load_env_key(var_name: str) -> str:
@@ -106,13 +113,37 @@ def _run_summary(run_dir: Path) -> dict[str, Any]:
 
 
 def _dhash_str(img: Image.Image) -> str:
-    g = list(img.convert("L").resize((9, 8)).getdata())
-    bits = [g[r * 9 + c] > g[r * 9 + c + 1] for r in range(8) for c in range(8)]
-    return "".join("1" if b else "0" for b in bits)
+    return dhash_bits(img)
 
 
 def _hamming(a: str, b: str) -> int:
     return sum(x != y for x, y in zip(a, b))
+
+
+def _load_dhash_cache(run_dir: Path) -> dict[str, list[Any]]:
+    key = run_dir.name
+    if key in _DHASH_CACHE:
+        return _DHASH_CACHE[key]
+    p = run_dir / "_internal" / "dhash_cache.json"
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                _DHASH_CACHE[key] = data
+                return data
+        except Exception:  # noqa: BLE001
+            pass
+    _DHASH_CACHE[key] = {}
+    return _DHASH_CACHE[key]
+
+
+def _save_dhash_cache(run_dir: Path, cache: dict[str, list[Any]]) -> None:
+    p = run_dir / "_internal" / "dhash_cache.json"
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(cache), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _load_photos(run_dir: Path) -> list[dict[str, Any]]:
@@ -130,6 +161,8 @@ def _load_photos(run_dir: Path) -> list[dict[str, Any]]:
         except Exception:  # noqa: BLE001
             pass
 
+    dhash_cache = _load_dhash_cache(run_dir)
+    dhash_dirty = False
     vote_map = feedback.get_vote_map()
     items: list[dict[str, Any]] = []
     for p in sorted(extracted_dir.iterdir()):
@@ -140,19 +173,31 @@ def _load_photos(run_dir: Path) -> list[dict[str, Any]]:
         if not isinstance(rep, dict):
             continue
         try:
-            with Image.open(p) as im:
-                im_rgb = ImageOps.exif_transpose(im).convert("RGB")
-                h = _dhash_str(im_rgb)
+            st = p.stat()
+            sig = [int(st.st_mtime_ns), int(st.st_size)]
+            cached_entry = dhash_cache.get(p.name)
+            if isinstance(cached_entry, list) and len(cached_entry) == 3 and cached_entry[0] == sig[0] and cached_entry[1] == sig[1]:
+                h = str(cached_entry[2])
+            else:
+                with Image.open(p) as im:
+                    im_rgb = ImageOps.exif_transpose(im).convert("RGB")
+                    h = _dhash_str(im_rgb)
+                dhash_cache[p.name] = [sig[0], sig[1], h]
+                dhash_dirty = True
         except Exception:  # noqa: BLE001
             h = "0" * 64
+        vote_rec = vote_map.get(p.stem) or {}
         norm = normalize_report(rep)
         items.append({
             "id": p.stem,
             "name": p.name,
             **norm,
             "hash": h,
-            "vote": (vote_map.get(p.stem) or {}).get("vote"),
+            "vote": vote_rec.get("vote"),
+            "feedback": vote_rec if vote_rec else None,
         })
+    if dhash_dirty:
+        _save_dhash_cache(run_dir, dhash_cache)
     return items
 
 
@@ -167,9 +212,15 @@ def meta():
         "presets": PRESETS,
         "styles": PRIORITY_STYLES,
         "crop_variants": CROP_VARIANTS,
+        "positive_tags": feedback.QUICK_TAGS_GOOD,
+        "negative_tags": feedback.QUICK_TAGS_BAD,
         "providers": [
             {"id": k, "label": v["label"]}
             for k, v in ai_pick.PROVIDERS.items()
+        ],
+        "sampling_profiles": [
+            {"id": k, "label": v["label"]}
+            for k, v in ai_pick.SAMPLING_PROFILES.items()
         ],
         "feedback_summary": feedback.build_summary(),
     }
@@ -196,7 +247,14 @@ def get_run(run_name: str):
         "run": _run_summary(run_dir),
         "photos": ordered,
         "groups": groups,
+        "logs": worker.read_activity_log(run_dir, limit=200),
     }
+
+
+@app.get("/api/runs/{run_name}/logs")
+def get_run_logs(run_name: str, limit: int = Query(200, ge=1, le=2000)):
+    run_dir = _resolve_run(run_name)
+    return {"logs": worker.read_activity_log(run_dir, limit=limit)}
 
 
 @app.get("/api/image/{run_name}/{filename}")
@@ -235,6 +293,9 @@ class FeedbackBody(BaseModel):
     vote: str
     tags: list[str] = []
     preferred_styles: list[str] = []
+    feedback_type: str = ""
+    custom_note: str = ""
+    mismatched_style: str = ""
 
 
 @app.post("/api/feedback")
@@ -244,8 +305,160 @@ def post_feedback(body: FeedbackBody):
         body.vote,
         tags=body.tags,
         preferred_styles=body.preferred_styles,
+        feedback_type=body.feedback_type,
+        custom_note=body.custom_note,
+        mismatched_style=body.mismatched_style,
     )
     return {"saved": entry, "summary": feedback.build_summary()}
+
+
+@app.delete("/api/feedback/{photo_id}")
+def undo_feedback(photo_id: str):
+    removed = feedback.delete_vote(photo_id)
+    return {"removed": removed, "photo_id": photo_id, "summary": feedback.build_summary()}
+
+
+class ExportBody(BaseModel):
+    photo_ids: list[str] = []
+    crop_choices: dict[str, str] = {}
+    preset: str = "Original"
+    include_originals: bool = True
+    include_crop_variants: bool = True
+    include_json_report: bool = True
+
+
+@app.post("/api/runs/{run_name}/export")
+async def export_run(run_name: str, body: ExportBody):
+    run_dir = _resolve_run(run_name)
+    all_photos = _load_photos(run_dir)
+    if body.photo_ids:
+        wanted = set(body.photo_ids)
+        selected = [p for p in all_photos if p["id"] in wanted or p["name"] in wanted]
+    else:
+        selected = all_photos
+    if not selected:
+        raise HTTPException(status_code=400, detail="No matching photos selected for export.")
+
+    clean_records = [{k: v for k, v in p.items() if k != "hash"} for p in selected]
+    zip_bytes = await asyncio.to_thread(
+        build_export_zip,
+        run_dir,
+        clean_records,
+        crop_choices=body.crop_choices,
+        preset=body.preset,
+        include_originals=body.include_originals,
+        include_crop_variants=body.include_crop_variants,
+        include_json_report=body.include_json_report,
+    )
+    filename = f"{run_dir.name}_ModelStudio_Export.zip"
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _configured_rpd_limit(provider_id: str, cfg: dict[str, Any], saved: dict[str, Any]) -> int:
+    env_override = os.environ.get(f"{provider_id.upper()}_RPD", "").strip()
+    if env_override.isdigit() and int(env_override) > 0:
+        return int(env_override)
+    if isinstance(saved.get("limit_rpd"), (int, float)) and int(saved["limit_rpd"]) > 0:
+        return int(saved["limit_rpd"])
+    return int(cfg.get("limit_rpd", 100))
+
+
+@app.get("/api/usage")
+def get_usage(run_name: str = Query("")):
+    today = datetime.now().strftime("%Y-%m-%d")
+    providers_out: list[dict[str, Any]] = []
+    for pid, cfg in ai_pick.PROVIDERS.items():
+        usage_path = OUTPUT_ROOT / f"{pid}_usage.json"
+        saved: dict[str, Any] = {}
+        if usage_path.is_file():
+            try:
+                saved = json.loads(usage_path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                saved = {}
+        same_day = saved.get("date") == today
+        requests_used = int(saved.get("requests", 0)) if same_day else 0
+        tokens_used = int(saved.get("tokens", 0)) if same_day else 0
+        limit_rpd = _configured_rpd_limit(pid, cfg, saved)
+        limit_tpd = int(saved.get("limit_tpd") or cfg.get("limit_tpd", 200_000))
+        providers_out.append({
+            "id": pid,
+            "label": cfg["label"],
+            "model": saved.get("model") or cfg["model"],
+            "date": saved.get("date") or today,
+            "requests": requests_used,
+            "limit_rpd": limit_rpd,
+            "remaining_rpd": max(0, limit_rpd - requests_used),
+            "pct_rpd": round(min(100.0, (requests_used / limit_rpd) * 100.0), 1) if limit_rpd > 0 else 0.0,
+            "tokens": tokens_used,
+            "limit_tpd": limit_tpd,
+            "failed_requests": int(saved.get("failed_requests", 0)) if same_day else 0,
+            "retries": int(saved.get("retries", 0)) if same_day else 0,
+            "avg_latency_ms": saved.get("avg_latency_ms"),
+        })
+
+    chunks: list[dict[str, Any]] = []
+    if run_name:
+        try:
+            rdir = _resolve_run(run_name)
+            idir = rdir / "_internal"
+            p1_done = 0
+            p1_total = 0
+            chunks_file = idir / "chunks.json"
+            if chunks_file.is_file():
+                cdata = json.loads(chunks_file.read_text(encoding="utf-8"))
+                if isinstance(cdata.get("pass1_done"), dict):
+                    p1_done = len(cdata["pass1_done"])
+                plan = cdata.get("plan") or {}
+                p1_total = max(p1_done, int(plan.get("est_p1_calls", p1_done) or p1_done))
+            scored_count = 0
+            cache_file = idir / "analysis_cache.json"
+            if cache_file.is_file():
+                ac = json.loads(cache_file.read_text(encoding="utf-8"))
+                if isinstance(ac.get("reports"), dict):
+                    scored_count = len(ac["reports"])
+            extracted_count = len(list((idir / "extracted").glob("*"))) if (idir / "extracted").is_dir() else 0
+            st_data = worker.read_status(rdir)
+            chunks = [
+                {
+                    "stage": "Frame selection",
+                    "requests": p1_done,
+                    "detail": f"{p1_done}/{p1_total} chunk(s)" if p1_total else f"{p1_done} chunk(s)",
+                    "status": "Complete" if (p1_total and p1_done >= p1_total) or (p1_done > 0 and not worker.is_running(rdir)) else ("Running" if worker.is_running(rdir) else "Not started"),
+                },
+                {
+                    "stage": "Photo scoring",
+                    "requests": scored_count,
+                    "detail": f"{scored_count}/{extracted_count} photo(s)" if extracted_count else f"{scored_count} photo(s)",
+                    "status": "Complete" if extracted_count and scored_count >= extracted_count else ("Partial" if scored_count > 0 else "Not started"),
+                },
+                {
+                    "stage": "Metadata & grouping",
+                    "requests": 1 if scored_count > 0 else 0,
+                    "detail": "Local (0 extra API calls)",
+                    "status": "Complete" if scored_count > 0 else "Not started",
+                },
+                {
+                    "stage": "Editing",
+                    "requests": 0,
+                    "detail": st_data.get("state", "local presets only"),
+                    "status": "Not started",
+                },
+            ]
+        except HTTPException:
+            chunks = []
+        except Exception:  # noqa: BLE001
+            chunks = []
+
+    return {
+        "date": today,
+        "providers": providers_out,
+        "chunks": chunks,
+        "note": "RPD limits are configurable via GEMINI_FLASH_RPD / GEMINI_RPD / GROQ_RPD environment variables.",
+    }
 
 
 @app.post("/api/runs/{run_name}/pause")
@@ -256,9 +469,14 @@ def pause_run(run_name: str):
 
 
 @app.post("/api/runs/{run_name}/resume")
-def resume_run(run_name: str, provider: str = Query("gemini")):
+def resume_run(
+    run_name: str,
+    provider: str = Query("gemini"),
+    profile: str = Query("balanced"),
+):
     run_dir = _resolve_run(run_name)
     prov = provider if provider in ai_pick.PROVIDERS else "gemini"
+    prof = profile if profile in ai_pick.SAMPLING_PROFILES else "balanced"
     env_var = ai_pick.PROVIDERS[prov]["env_var"]
     api_key = _load_env_key(env_var)
     if not api_key:
@@ -267,6 +485,7 @@ def resume_run(run_name: str, provider: str = Query("gemini")):
         run_dir,
         api_key,
         provider=prov,
+        profile=prof,
         usage_path=OUTPUT_ROOT / f"{prov}_usage.json",
         auto_switch=True,
         fallback_keys={
@@ -275,7 +494,7 @@ def resume_run(run_name: str, provider: str = Query("gemini")):
             "groq": _load_env_key("GROQ_API_KEY"),
         },
     )
-    return {"started": True, "provider": prov}
+    return {"started": True, "provider": prov, "profile": prof}
 
 
 @app.get("/api/local-videos")
@@ -318,11 +537,13 @@ def _next_run_dir(project_name: str) -> Path:
 async def create_new_run(
     project_name: str = Form("project"),
     provider: str = Form("gemini"),
+    profile: str = Form("balanced"),
     custom_style: str = Form(""),
     local_video_paths: str = Form("[]"),
     files: list[UploadFile] = File(default=[]),
 ):
     prov = provider if provider in ai_pick.PROVIDERS else "gemini"
+    prof = profile if profile in ai_pick.SAMPLING_PROFILES else "balanced"
     env_var = ai_pick.PROVIDERS[prov]["env_var"]
     api_key = _load_env_key(env_var)
     if not api_key:
@@ -356,6 +577,7 @@ async def create_new_run(
         "project_name": project_name,
         "local_videos": [str(p) for p in chosen_local],
         "custom_style": custom_style.strip(),
+        "profile": prof,
         "weights": {},
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -365,6 +587,7 @@ async def create_new_run(
         run_dir,
         api_key,
         provider=prov,
+        profile=prof,
         custom=custom_style.strip(),
         usage_path=OUTPUT_ROOT / f"{prov}_usage.json",
         local_videos=[str(p) for p in chosen_local],
@@ -379,30 +602,53 @@ async def create_new_run(
 
 
 @app.post("/api/runs/{run_name}/rerun")
-def rerun_project(run_name: str, provider: str = Query("gemini")):
+def rerun_project(
+    run_name: str,
+    provider: str = Query("gemini"),
+    profile: str = Query("balanced"),
+):
     run_dir = _resolve_run(run_name)
     prov = provider if provider in ai_pick.PROVIDERS else "gemini"
+    prof = profile if profile in ai_pick.SAMPLING_PROFILES else "balanced"
     env_var = ai_pick.PROVIDERS[prov]["env_var"]
     api_key = _load_env_key(env_var)
     if not api_key:
         raise HTTPException(status_code=400, detail=f"Missing {env_var} in .env")
 
     videos = worker._discover_videos(run_dir)
+    old_source = run_dir / "_internal" / "source"
+    old_extracted = run_dir / "_internal" / "extracted"
+    source_images: list[Path] = []
+    if old_source.exists():
+        for f in sorted(old_source.iterdir()):
+            if f.is_file() and f.suffix.lower() in IMAGE_EXTS:
+                source_images.append(f)
+    # Fallback: if an older run has no videos & no _internal/source images, reuse its extracted frames
+    if not videos and not source_images and old_extracted.exists():
+        source_images = sorted(
+            f for f in old_extracted.iterdir()
+            if f.is_file() and f.suffix.lower() in IMAGE_EXTS
+        )
+
+    if not videos and not source_images:
+        raise HTTPException(
+            status_code=400,
+            detail="No source videos or photos found in this project to re-run.",
+        )
+
     base = re.sub(r"^\d+_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}_", "", run_dir.name)
     new_dir = _next_run_dir(f"{base}_{prov}")
     new_idir = new_dir / "_internal"
     (new_idir / "extracted").mkdir(parents=True, exist_ok=True)
     (new_idir / "source").mkdir(parents=True, exist_ok=True)
-    old_source = run_dir / "_internal" / "source"
-    if old_source.exists():
-        for f in old_source.iterdir():
-            if f.is_file() and f.suffix.lower() in IMAGE_EXTS:
-                (new_idir / "extracted" / f.name).write_bytes(f.read_bytes())
+    for f in source_images:
+        (new_idir / "extracted" / f.name).write_bytes(f.read_bytes())
 
     manifest = {
         "project_name": f"{base}_{prov}",
         "local_videos": [str(v) for v in videos],
         "custom_style": "",
+        "profile": prof,
         "weights": {},
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -412,6 +658,7 @@ def rerun_project(run_name: str, provider: str = Query("gemini")):
         new_dir,
         api_key,
         provider=prov,
+        profile=prof,
         usage_path=OUTPUT_ROOT / f"{prov}_usage.json",
         local_videos=[str(v) for v in videos],
         auto_switch=True,
@@ -424,12 +671,57 @@ def rerun_project(run_name: str, provider: str = Query("gemini")):
     return {"started": True, "run": _run_summary(new_dir)}
 
 
+def _force_rmtree(path: Path) -> None:
+    """Remove a directory tree reliably on Windows (handles read-only attrs & brief locks)."""
+    import stat
+    import time
+
+    def _on_err(func, p, _exc_info):
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+        except Exception:  # noqa: BLE001
+            pass
+
+    last_err: Exception | None = None
+    for attempt in range(4):
+        if not path.exists():
+            return
+        try:
+            shutil.rmtree(path, onerror=_on_err)
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+        if not path.exists():
+            return
+        time.sleep(0.25 * (attempt + 1))
+
+    if path.exists():
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not delete folder (a file may be open in another app): {last_err or path.name}",
+        )
+
+
 @app.delete("/api/runs/{run_name}")
 def delete_run(run_name: str):
     run_dir = _resolve_run(run_name)
     if worker.is_running(run_dir):
-        raise HTTPException(status_code=409, detail="Pause the project before deleting.")
-    shutil.rmtree(run_dir, ignore_errors=True)
+        st = worker.read_status(run_dir).get("state", "")
+        if worker.is_stop_requested(run_dir) or st == "paused":
+            stopped = worker.wait_for_stop(run_dir, timeout=4.0)
+            if not stopped:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Project is still finishing its last API call — wait a couple seconds and click Delete again.",
+                )
+        else:
+            raise HTTPException(status_code=409, detail="Pause the project before deleting.")
+    _force_rmtree(run_dir)
+    _DHASH_CACHE.pop(run_name, None)
+    # Drop cached thumbnails belonging to this run
+    stale_keys = [k for k in _IMG_CACHE if k[0].startswith(f"{run_name}/")]
+    for k in stale_keys:
+        _IMG_CACHE.pop(k, None)
     return {"deleted": run_name}
 
 
@@ -438,4 +730,9 @@ app.mount("/web", StaticFiles(directory=str(WEB_DIR)), name="web")
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("server:app", host="127.0.0.1", port=8000, reload=False)
+    uvicorn.run(
+        "server:app",
+        host="127.0.0.1",
+        port=8000,
+        reload=os.environ.get("MODELSTUDIO_RELOAD", "1") != "0",
+    )
