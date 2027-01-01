@@ -447,7 +447,13 @@
     <div class="status-banner" id="statusBanner">
       <div id="statusHeadline" style="font-weight:600;font-size:13px"></div>
       <div id="statusDetail" style="font-size:12px;color:var(--muted);margin-top:2px"></div>
-      <div class="progress-track"><div class="progress-fill" id="progressFill" style="width:0%"></div></div>
+      <div class="progress-track" id="progressTrack"><div class="progress-fill" id="progressFill" style="width:0%"></div></div>
+      <details id="activityLogBox" style="margin-top:8px">
+        <summary style="cursor:pointer;font-size:12px;color:var(--muted);user-select:none">
+          Activity log <span id="activityLogCount">(0)</span>
+        </summary>
+        <pre id="activityLogBody" style="margin:6px 0 0;padding:8px 10px;max-height:200px;overflow:auto;background:rgba(0,0,0,0.35);border:1px solid var(--border);border-radius:8px;font-size:11px;line-height:1.45;color:var(--text);white-space:pre-wrap;word-break:break-word"></pre>
+      </details>
     </div>
 
     <div class="controls">
@@ -481,7 +487,15 @@
       </label>
     </div>
 
+    <div id="viewTabs" style="display:flex;gap:8px;margin-bottom:12px;border-bottom:1px solid var(--border);padding-bottom:8px">
+      <button class="btn btn-primary" id="tabGalleryBtn">Gallery</button>
+      <button class="btn" id="tabReviewBtn">Review</button>
+      <button class="btn" id="tabFeedbackBtn">Feedback</button>
+    </div>
+
     <div class="grid" id="gallery"></div>
+    <div id="reviewView" style="display:none"></div>
+    <div id="feedbackView" style="display:none"></div>
     <div id="drawerHost"></div>
   </main>
 
@@ -521,6 +535,14 @@
       <div class="field">
         <span>Or include local video(s) from C:\vscode</span>
         <div id="localVidList" style="display:flex;flex-direction:column;gap:5px;max-height:130px;overflow-y:auto"></div>
+      </div>
+      <div class="field">
+        <span>AI model</span>
+        <select id="newProjProvider"></select>
+      </div>
+      <div class="field">
+        <span>Sampling speed</span>
+        <select id="newProjProfile"></select>
       </div>
       <div class="field">
         <span>Custom style (optional)</span>
@@ -566,6 +588,9 @@
       feedbackDraft: { vote: 'good', tags: [], custom_note: '', mismatched_style: '' },
       provider: 'gemini',
       profile: 'balanced',
+      activeTab: 'gallery',
+      reviewIndex: 0,
+      startingProj: false,
     };
 
     async function api(url, opts) {
@@ -615,7 +640,7 @@
       }
 
       const sortEl = document.getElementById('sortSelect');
-      const opts = ['Overall', 'Technical quality', 'Potential', ...(state.meta?.styles || [])];
+      const opts = ['Overall', 'Aesthetic appeal', 'Technical quality', 'Expression', 'Posture', 'Composition', 'Potential', ...(state.meta?.styles || [])];
       sortEl.innerHTML = opts.map(o => `<option value="${o}" ${state.sortBy === o ? 'selected' : ''}>${o}</option>`).join('');
 
       const presetEl = document.getElementById('presetChips');
@@ -645,11 +670,26 @@
       document.getElementById('runTitle').textContent = r.label;
       pauseBtn.style.display = r.running ? 'inline-flex' : 'none';
       resumeBtn.style.display = (!r.running && (r.state === 'paused' || r.state === 'error')) ? 'inline-flex' : 'none';
-      if (r.running || r.state === 'paused' || r.state === 'error') {
+      const logs = state.runData?.logs || [];
+      const active = r.running || r.state === 'paused' || r.state === 'error';
+      const track = document.getElementById('progressTrack');
+      const logBox = document.getElementById('activityLogBox');
+      const logCount = document.getElementById('activityLogCount');
+      const logBody = document.getElementById('activityLogBody');
+
+      if (active || logs.length) {
         banner.style.display = 'block';
         document.getElementById('statusHeadline').textContent = r.headline || r.state;
         document.getElementById('statusDetail').textContent = r.detail || r.error || '';
         document.getElementById('progressFill').style.width = `${Math.round((r.progress || 0) * 100)}%`;
+        if (track) track.style.display = active ? 'block' : 'none';
+        if (logBox) logBox.style.display = logs.length ? 'block' : 'none';
+        if (logCount) logCount.textContent = `(${logs.length})`;
+        if (logBody) {
+          const wasAtBottom = (logBody.scrollHeight - logBody.scrollTop - logBody.clientHeight) < 24;
+          logBody.textContent = logs.join('\n');
+          if (wasAtBottom) logBody.scrollTop = logBody.scrollHeight;
+        }
       } else {
         banner.style.display = 'none';
       }
@@ -755,6 +795,15 @@
         badBtn.title = 'Reject / style mismatch feedback with reason tags';
         badBtn.onclick = () => openFeedbackDrawer(p, 'bad');
 
+        const reviewBtn = document.createElement('button');
+        reviewBtn.className = 'vote-btn';
+        reviewBtn.textContent = 'Review';
+        reviewBtn.title = 'Open detailed analysis & improvement review';
+        reviewBtn.onclick = () => {
+          state.reviewIndex = idx;
+          setActiveTab('review');
+        };
+
         const grpBtn = document.createElement('button');
         grpBtn.className = 'vote-btn';
         grpBtn.textContent = g.members.length > 1 ? `Group (${g.members.length})` : 'Details';
@@ -764,7 +813,7 @@
           renderDrawer();
         };
 
-        acts.append(goodBtn, badBtn, grpBtn);
+        acts.append(goodBtn, badBtn, reviewBtn, grpBtn);
         body.appendChild(acts);
         if (p.feedback && ((p.feedback.tags || []).length || p.feedback.vote === 'style_mismatch')) {
           const fnote = document.createElement('div');
@@ -940,6 +989,144 @@
       document.getElementById('closeGrpBtn').onclick = () => { state.openGroupId = null; state.drawerMode = null; renderDrawer(); };
     }
 
+    function getRankedGroups() {
+      return (state.runData?.groups || [])
+        .filter(g => g.leader.overall >= state.threshold && !(g.leader.rejection_reasons || []).length)
+        .sort((a, b) => scoreForSort(b.leader) - scoreForSort(a.leader));
+    }
+
+    function setActiveTab(tab) {
+      state.activeTab = tab;
+      document.getElementById('tabGalleryBtn').className = 'btn' + (tab === 'gallery' ? ' btn-primary' : '');
+      document.getElementById('tabReviewBtn').className = 'btn' + (tab === 'review' ? ' btn-primary' : '');
+      document.getElementById('tabFeedbackBtn').className = 'btn' + (tab === 'feedback' ? ' btn-primary' : '');
+      document.getElementById('gallery').style.display = tab === 'gallery' ? 'grid' : 'none';
+      document.getElementById('reviewView').style.display = tab === 'review' ? 'block' : 'none';
+      document.getElementById('feedbackView').style.display = tab === 'feedback' ? 'block' : 'none';
+      if (tab === 'review') renderReviewView();
+      if (tab === 'feedback') renderFeedbackView();
+    }
+
+    function renderReviewView() {
+      const host = document.getElementById('reviewView');
+      const groups = getRankedGroups();
+      if (!groups.length) {
+        host.innerHTML = `<div class="drawer" style="margin-top:8px"><p style="margin:0;color:var(--muted);font-size:13px">No photos currently meet the quality threshold (${state.threshold}). Lower the threshold or run a project first.</p></div>`;
+        return;
+      }
+      state.reviewIndex = Math.max(0, Math.min(state.reviewIndex, groups.length - 1));
+      const p = groups[state.reviewIndex].leader;
+      const crop = state.selectedCrops[p.id] || 'Original (Full)';
+      const metric = (lbl, val) => val != null ? `<div style="padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:rgba(255,255,255,0.03)"><div style="font-size:10px;color:var(--muted)">${lbl}</div><div style="font-size:16px;font-weight:700">${Math.round(val)}</div></div>` : '';
+      const strengths = (p.strengths || []).map(s => `<li>${s}</li>`).join('') || '<li style="color:var(--muted)">No specific strengths recorded.</li>';
+      const improvements = (p.improvement_areas || []).map(s => `<li>${s}</li>`).join('') || '<li style="color:var(--muted)">Looks strong — no major fixes suggested.</li>';
+      const cat = p.aesthetic_category ? `<span class="crop-chip active" style="cursor:default">${p.aesthetic_category}</span>` : '';
+      const rec = (p.recommended_styles || []).map(s => `<span class="crop-chip" style="cursor:default">${s}</span>`).join(' ');
+      const imgUrl = `/api/image/${encodeURIComponent(state.activeRun)}/${encodeURIComponent(p.name)}?preset=${encodeURIComponent(state.preset)}&max_size=1200`;
+
+      host.innerHTML = `<div class="drawer" style="margin-top:4px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+          <div style="display:flex;align-items:center;gap:8px">
+            <h3 style="margin:0;font-size:16px">Review · #${state.reviewIndex + 1} of ${groups.length}</h3>
+            ${cat}
+          </div>
+          <div style="display:flex;gap:6px">
+            <button class="btn" id="revPrevBtn" ${state.reviewIndex === 0 ? 'disabled' : ''}>← Prev</button>
+            <button class="btn" id="revNextBtn" ${state.reviewIndex >= groups.length - 1 ? 'disabled' : ''}>Next →</button>
+            <button class="btn" id="revGoodBtn">👍 Good</button>
+            <button class="btn" id="revBadBtn">👎 Bad</button>
+            <button class="btn" id="revBackBtn">Back to Gallery</button>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:minmax(260px, 1fr) minmax(280px, 1.2fr);gap:18px;align-items:start">
+          <div>
+            <img src="${imgUrl}" alt="${p.name}" style="width:100%;max-height:70vh;object-fit:contain;border-radius:12px;border:1px solid var(--border);background:#09090d" />
+            <div style="font-size:11px;color:var(--muted);margin-top:6px">${p.name} · Crop: ${crop}${p.confidence ? ` · Confidence: ${p.confidence}` : ''}${p.uncertainty_reason ? ` (${p.uncertainty_reason})` : ''}</div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:12px">
+            <div>
+              <div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:0.06em;margin-bottom:4px">Why it's ranked #${state.reviewIndex + 1}</div>
+              <div style="font-size:13px;line-height:1.5">${p.why || 'Selected for overall visual appeal, mood, and composition.'}</div>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(95px,1fr));gap:8px">
+              ${metric('Aesthetic', p.aesthetic_appeal)}
+              ${metric('Overall', p.overall)}
+              ${metric('Technical', p.technical_quality)}
+              ${metric('Expression', p.expression_score)}
+              ${metric('Posture', p.posture_score)}
+              ${metric('Composition', p.composition_score)}
+              ${metric('Potential', p.potential)}
+            </div>
+            <div>
+              <div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:0.06em;margin-bottom:4px">Strengths</div>
+              <ul style="margin:0;padding-left:18px;font-size:12px;line-height:1.5">${strengths}</ul>
+            </div>
+            <div>
+              <div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:0.06em;margin-bottom:4px">Areas of improvement</div>
+              <ul style="margin:0;padding-left:18px;font-size:12px;line-height:1.5">${improvements}</ul>
+            </div>
+            ${rec ? `<div><div style="font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:0.06em;margin-bottom:6px">Best styles</div><div style="display:flex;flex-wrap:wrap;gap:6px">${rec}</div></div>` : ''}
+          </div>
+        </div>
+      </div>`;
+      document.getElementById('revPrevBtn').onclick = () => { if (state.reviewIndex > 0) { state.reviewIndex--; renderReviewView(); } };
+      document.getElementById('revNextBtn').onclick = () => { if (state.reviewIndex < groups.length - 1) { state.reviewIndex++; renderReviewView(); } };
+      document.getElementById('revGoodBtn').onclick = () => openFeedbackDrawer(p, 'good');
+      document.getElementById('revBadBtn').onclick = () => openFeedbackDrawer(p, 'bad');
+      document.getElementById('revBackBtn').onclick = () => setActiveTab('gallery');
+    }
+
+    function renderFeedbackView() {
+      const host = document.getElementById('feedbackView');
+      const s = state.meta?.feedback_summary || { total_votes: 0, good_count: 0, bad_count: 0, mismatch_count: 0, positive_patterns: [], negative_patterns: [], style_preferences: [] };
+      const photos = (state.runData?.photos || []).filter(p => p.feedback || p.vote);
+      const rows = photos.map(p => {
+        const tags = ((p.feedback && p.feedback.tags) || []).map(t => t.replace(/_/g, ' ')).join(', ');
+        const note = (p.feedback && p.feedback.custom_note) || '';
+        const imgUrl = `/api/image/${encodeURIComponent(state.activeRun)}/${encodeURIComponent(p.name)}?max_size=300`;
+        const badgeColor = p.vote === 'good' ? '#4ade80' : (p.vote === 'style_mismatch' ? '#fbbf24' : '#f87171');
+        return `<div style="display:flex;gap:12px;align-items:center;padding:8px;border:1px solid var(--border);border-radius:10px;background:rgba(255,255,255,0.02)">
+          <img src="${imgUrl}" style="width:64px;height:64px;object-fit:cover;border-radius:8px;flex-shrink:0" />
+          <div style="flex:1;min-width:0">
+            <div style="font-size:12px;font-weight:600"><span style="color:${badgeColor}">${(p.vote || '').toUpperCase()}</span> · ${p.name} <span style="color:var(--muted);font-weight:400">(Score ${Math.round(p.overall)})</span></div>
+            <div style="font-size:11px;color:var(--muted);margin-top:2px">${tags || 'No tags'}${note ? ` · "${note}"` : ''}</div>
+          </div>
+          <button class="btn" data-edit-fb="${p.id}">Edit</button>
+        </div>`;
+      }).join('') || `<div style="font-size:12px;color:var(--muted)">No voted photos in this project yet. Use 👍 / 👎 in Gallery or Review to teach your taste.</div>`;
+
+      host.innerHTML = `<div class="drawer" style="margin-top:4px;display:flex;flex-direction:column;gap:14px">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+          <h3 style="margin:0;font-size:16px">Feedback &amp; Taste Memory</h3>
+          <span style="font-size:12px;color:var(--muted)">${s.total_votes || 0} total votes (${s.good_count || 0} good · ${s.bad_count || 0} bad · ${s.mismatch_count || 0} style mismatch)</span>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">
+          <div style="padding:10px;border:1px solid var(--border);border-radius:10px">
+            <div style="font-size:11px;color:#4ade80;font-weight:600;margin-bottom:4px">Liked patterns (sent to prompts)</div>
+            <div style="font-size:12px">${(s.positive_patterns || []).join(', ') || 'None yet'}</div>
+          </div>
+          <div style="padding:10px;border:1px solid var(--border);border-radius:10px">
+            <div style="font-size:11px;color:#f87171;font-weight:600;margin-bottom:4px">Avoid patterns (sent to prompts)</div>
+            <div style="font-size:12px">${(s.negative_patterns || []).join(', ') || 'None yet'}</div>
+          </div>
+          <div style="padding:10px;border:1px solid var(--border);border-radius:10px">
+            <div style="font-size:11px;color:var(--muted);font-weight:600;margin-bottom:4px">Style preferences (outfit-agnostic)</div>
+            <div style="font-size:12px">${(s.style_preferences || []).join(', ') || 'None yet'}</div>
+          </div>
+        </div>
+        <div>
+          <div style="font-size:12px;font-weight:600;margin-bottom:8px">Votes in current project (${photos.length})</div>
+          <div style="display:flex;flex-direction:column;gap:8px">${rows}</div>
+        </div>
+      </div>`;
+      host.querySelectorAll('[data-edit-fb]').forEach(btn => {
+        btn.onclick = () => {
+          const target = photos.find(x => x.id === btn.getAttribute('data-edit-fb'));
+          if (target) openFeedbackDrawer(target, target.vote || 'good');
+        };
+      });
+    }
+
     async function selectRun(name) {
       state.activeRun = name;
       state.openGroupId = null;
@@ -947,6 +1134,8 @@
       state.runData = await api(`/api/runs/${encodeURIComponent(name)}`);
       renderStatus();
       renderGallery();
+      if (state.activeTab === 'review') renderReviewView();
+      if (state.activeTab === 'feedback') renderFeedbackView();
     }
 
     async function refreshRuns() {
@@ -1025,10 +1214,23 @@
         document.getElementById('exportErr').textContent = err.message || 'Export failed.';
       }
     };
+    document.getElementById('tabGalleryBtn').onclick = () => setActiveTab('gallery');
+    document.getElementById('tabReviewBtn').onclick = () => setActiveTab('review');
+    document.getElementById('tabFeedbackBtn').onclick = () => setActiveTab('feedback');
+
     document.getElementById('pauseBtn').onclick = async () => {
       if (!state.activeRun) return;
-      await api(`/api/runs/${encodeURIComponent(state.activeRun)}/pause`, { method: 'POST' });
-      await selectRun(state.activeRun);
+      const btn = document.getElementById('pauseBtn');
+      const oldText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Pausing...';
+      try {
+        await api(`/api/runs/${encodeURIComponent(state.activeRun)}/pause`, { method: 'POST' });
+        await selectRun(state.activeRun);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = oldText;
+      }
     };
     document.getElementById('resumeBtn').onclick = async () => {
       if (!state.activeRun) return;
@@ -1043,6 +1245,23 @@
     };
     document.getElementById('newProjBtn').onclick = async () => {
       document.getElementById('newProjErr').textContent = '';
+      const npProv = document.getElementById('newProjProvider');
+      if (npProv) {
+        npProv.innerHTML = (state.meta?.providers || []).map(p =>
+          `<option value="${p.id}" ${state.provider === p.id ? 'selected' : ''}>${p.label}</option>`
+        ).join('');
+      }
+      const npProf = document.getElementById('newProjProfile');
+      if (npProf) {
+        const profs = state.meta?.sampling_profiles || [
+          { id: 'fast', label: 'Fast (fewer API calls)' },
+          { id: 'balanced', label: 'Balanced (default)' },
+          { id: 'thorough', label: 'Thorough (more poses)' },
+        ];
+        npProf.innerHTML = profs.map(p =>
+          `<option value="${p.id}" ${state.profile === p.id ? 'selected' : ''}>${p.label}</option>`
+        ).join('');
+      }
       const res = await api('/api/local-videos');
       const box = document.getElementById('localVidList');
       box.innerHTML = (res.videos || []).map(v =>
@@ -1054,10 +1273,23 @@
       document.getElementById('newModal').classList.remove('open');
     };
     document.getElementById('startProjBtn').onclick = async () => {
+      if (state.startingProj) return;
+      state.startingProj = true;
+      const btn = document.getElementById('startProjBtn');
+      const oldText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Starting...';
+      document.getElementById('newProjErr').textContent = '';
+
+      const chosenProv = document.getElementById('newProjProvider')?.value || state.provider;
+      const chosenProf = document.getElementById('newProjProfile')?.value || state.profile;
+      state.provider = chosenProv;
+      state.profile = chosenProf;
+
       const fd = new FormData();
       fd.append('project_name', document.getElementById('newProjName').value || 'project');
-      fd.append('provider', state.provider);
-      fd.append('profile', state.profile);
+      fd.append('provider', chosenProv);
+      fd.append('profile', chosenProf);
       fd.append('custom_style', document.getElementById('newProjCustom').value || '');
       const locals = [...document.querySelectorAll('.local-vid-cb:checked')].map(el => el.value);
       fd.append('local_video_paths', JSON.stringify(locals));
@@ -1070,13 +1302,44 @@
         if (res.run?.name) await selectRun(res.run.name);
       } catch (err) {
         document.getElementById('newProjErr').textContent = err.message || 'Failed to start project.';
+      } finally {
+        state.startingProj = false;
+        btn.disabled = false;
+        btn.textContent = oldText;
       }
     };
     document.getElementById('deleteBtn').onclick = async () => {
-      if (!state.activeRun || !confirm(`Delete ${state.activeRun}?`)) return;
-      await api(`/api/runs/${encodeURIComponent(state.activeRun)}`, { method: 'DELETE' });
-      state.activeRun = null;
-      await refreshRuns();
+      if (!state.activeRun) return;
+      const target = state.activeRun;
+      if (!confirm(`Delete "${target}" permanently?`)) return;
+      const btn = document.getElementById('deleteBtn');
+      const oldText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Deleting...';
+      try {
+        await api(`/api/runs/${encodeURIComponent(target)}`, { method: 'DELETE' });
+        state.activeRun = null;
+        state.runData = null;
+        state.openGroupId = null;
+        state.drawerMode = null;
+        await refreshRuns();
+        if (!state.activeRun) {
+          document.getElementById('runTitle').textContent = 'Select a project';
+          document.getElementById('statusBanner').style.display = 'none';
+          document.getElementById('gallery').innerHTML = '';
+          document.getElementById('drawerHost').innerHTML = '';
+        }
+      } catch (err) {
+        let msg = err.message || 'Delete failed.';
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed.detail) msg = parsed.detail;
+        } catch {}
+        alert(msg);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = oldText;
+      }
     };
 
     // Boot

@@ -27,7 +27,12 @@ import ai_pick
 from editing import CROP_VARIANTS, PRESETS, apply_preset
 from export import build_export_zip
 import feedback
-from intelligence import PRIORITY_STYLES, group_similar_photos, normalize_report
+from intelligence import (
+    PRIORITY_STYLES,
+    dhash_bits,
+    group_similar_photos,
+    normalize_report,
+)
 import worker
 
 APP_DIR = Path(__file__).resolve().parent
@@ -41,6 +46,7 @@ app = FastAPI(title="ModelStudio AI", version="2.0")
 IMAGE_EXTS = worker.IMAGE_EXTS
 
 _IMG_CACHE: dict[tuple[str, int, str, int], bytes] = {}
+_DHASH_CACHE: dict[str, dict[str, list[Any]]] = {}
 
 
 def _load_env_key(var_name: str) -> str:
@@ -107,13 +113,37 @@ def _run_summary(run_dir: Path) -> dict[str, Any]:
 
 
 def _dhash_str(img: Image.Image) -> str:
-    g = list(img.convert("L").resize((9, 8)).getdata())
-    bits = [g[r * 9 + c] > g[r * 9 + c + 1] for r in range(8) for c in range(8)]
-    return "".join("1" if b else "0" for b in bits)
+    return dhash_bits(img)
 
 
 def _hamming(a: str, b: str) -> int:
     return sum(x != y for x, y in zip(a, b))
+
+
+def _load_dhash_cache(run_dir: Path) -> dict[str, list[Any]]:
+    key = run_dir.name
+    if key in _DHASH_CACHE:
+        return _DHASH_CACHE[key]
+    p = run_dir / "_internal" / "dhash_cache.json"
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                _DHASH_CACHE[key] = data
+                return data
+        except Exception:  # noqa: BLE001
+            pass
+    _DHASH_CACHE[key] = {}
+    return _DHASH_CACHE[key]
+
+
+def _save_dhash_cache(run_dir: Path, cache: dict[str, list[Any]]) -> None:
+    p = run_dir / "_internal" / "dhash_cache.json"
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(cache), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _load_photos(run_dir: Path) -> list[dict[str, Any]]:
@@ -131,6 +161,8 @@ def _load_photos(run_dir: Path) -> list[dict[str, Any]]:
         except Exception:  # noqa: BLE001
             pass
 
+    dhash_cache = _load_dhash_cache(run_dir)
+    dhash_dirty = False
     vote_map = feedback.get_vote_map()
     items: list[dict[str, Any]] = []
     for p in sorted(extracted_dir.iterdir()):
@@ -141,9 +173,17 @@ def _load_photos(run_dir: Path) -> list[dict[str, Any]]:
         if not isinstance(rep, dict):
             continue
         try:
-            with Image.open(p) as im:
-                im_rgb = ImageOps.exif_transpose(im).convert("RGB")
-                h = _dhash_str(im_rgb)
+            st = p.stat()
+            sig = [int(st.st_mtime_ns), int(st.st_size)]
+            cached_entry = dhash_cache.get(p.name)
+            if isinstance(cached_entry, list) and len(cached_entry) == 3 and cached_entry[0] == sig[0] and cached_entry[1] == sig[1]:
+                h = str(cached_entry[2])
+            else:
+                with Image.open(p) as im:
+                    im_rgb = ImageOps.exif_transpose(im).convert("RGB")
+                    h = _dhash_str(im_rgb)
+                dhash_cache[p.name] = [sig[0], sig[1], h]
+                dhash_dirty = True
         except Exception:  # noqa: BLE001
             h = "0" * 64
         vote_rec = vote_map.get(p.stem) or {}
@@ -156,6 +196,8 @@ def _load_photos(run_dir: Path) -> list[dict[str, Any]]:
             "vote": vote_rec.get("vote"),
             "feedback": vote_rec if vote_rec else None,
         })
+    if dhash_dirty:
+        _save_dhash_cache(run_dir, dhash_cache)
     return items
 
 
@@ -205,7 +247,14 @@ def get_run(run_name: str):
         "run": _run_summary(run_dir),
         "photos": ordered,
         "groups": groups,
+        "logs": worker.read_activity_log(run_dir, limit=200),
     }
+
+
+@app.get("/api/runs/{run_name}/logs")
+def get_run_logs(run_name: str, limit: int = Query(200, ge=1, le=2000)):
+    run_dir = _resolve_run(run_name)
+    return {"logs": worker.read_activity_log(run_dir, limit=limit)}
 
 
 @app.get("/api/image/{run_name}/{filename}")
@@ -567,16 +616,33 @@ def rerun_project(
         raise HTTPException(status_code=400, detail=f"Missing {env_var} in .env")
 
     videos = worker._discover_videos(run_dir)
+    old_source = run_dir / "_internal" / "source"
+    old_extracted = run_dir / "_internal" / "extracted"
+    source_images: list[Path] = []
+    if old_source.exists():
+        for f in sorted(old_source.iterdir()):
+            if f.is_file() and f.suffix.lower() in IMAGE_EXTS:
+                source_images.append(f)
+    # Fallback: if an older run has no videos & no _internal/source images, reuse its extracted frames
+    if not videos and not source_images and old_extracted.exists():
+        source_images = sorted(
+            f for f in old_extracted.iterdir()
+            if f.is_file() and f.suffix.lower() in IMAGE_EXTS
+        )
+
+    if not videos and not source_images:
+        raise HTTPException(
+            status_code=400,
+            detail="No source videos or photos found in this project to re-run.",
+        )
+
     base = re.sub(r"^\d+_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}_", "", run_dir.name)
     new_dir = _next_run_dir(f"{base}_{prov}")
     new_idir = new_dir / "_internal"
     (new_idir / "extracted").mkdir(parents=True, exist_ok=True)
     (new_idir / "source").mkdir(parents=True, exist_ok=True)
-    old_source = run_dir / "_internal" / "source"
-    if old_source.exists():
-        for f in old_source.iterdir():
-            if f.is_file() and f.suffix.lower() in IMAGE_EXTS:
-                (new_idir / "extracted" / f.name).write_bytes(f.read_bytes())
+    for f in source_images:
+        (new_idir / "extracted" / f.name).write_bytes(f.read_bytes())
 
     manifest = {
         "project_name": f"{base}_{prov}",
@@ -605,12 +671,57 @@ def rerun_project(
     return {"started": True, "run": _run_summary(new_dir)}
 
 
+def _force_rmtree(path: Path) -> None:
+    """Remove a directory tree reliably on Windows (handles read-only attrs & brief locks)."""
+    import stat
+    import time
+
+    def _on_err(func, p, _exc_info):
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+        except Exception:  # noqa: BLE001
+            pass
+
+    last_err: Exception | None = None
+    for attempt in range(4):
+        if not path.exists():
+            return
+        try:
+            shutil.rmtree(path, onerror=_on_err)
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+        if not path.exists():
+            return
+        time.sleep(0.25 * (attempt + 1))
+
+    if path.exists():
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not delete folder (a file may be open in another app): {last_err or path.name}",
+        )
+
+
 @app.delete("/api/runs/{run_name}")
 def delete_run(run_name: str):
     run_dir = _resolve_run(run_name)
     if worker.is_running(run_dir):
-        raise HTTPException(status_code=409, detail="Pause the project before deleting.")
-    shutil.rmtree(run_dir, ignore_errors=True)
+        st = worker.read_status(run_dir).get("state", "")
+        if worker.is_stop_requested(run_dir) or st == "paused":
+            stopped = worker.wait_for_stop(run_dir, timeout=4.0)
+            if not stopped:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Project is still finishing its last API call — wait a couple seconds and click Delete again.",
+                )
+        else:
+            raise HTTPException(status_code=409, detail="Pause the project before deleting.")
+    _force_rmtree(run_dir)
+    _DHASH_CACHE.pop(run_name, None)
+    # Drop cached thumbnails belonging to this run
+    stale_keys = [k for k in _IMG_CACHE if k[0].startswith(f"{run_name}/")]
+    for k in stale_keys:
+        _IMG_CACHE.pop(k, None)
     return {"deleted": run_name}
 
 
@@ -619,4 +730,9 @@ app.mount("/web", StaticFiles(directory=str(WEB_DIR)), name="web")
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("server:app", host="127.0.0.1", port=8000, reload=False)
+    uvicorn.run(
+        "server:app",
+        host="127.0.0.1",
+        port=8000,
+        reload=os.environ.get("MODELSTUDIO_RELOAD", "1") != "0",
+    )

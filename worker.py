@@ -21,7 +21,12 @@ from PIL import Image, ImageEnhance, ImageOps
 
 import ai_pick
 from intelligence import build_prompt_preferences
-from intelligence.similarity_engine import dhash_bits, hamming_distance
+from intelligence.similarity_engine import (
+    dhash_bits,
+    diversity_rank,
+    hamming_distance,
+    photo_fingerprint,
+)
 
 VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".avi", ".webm")
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
@@ -35,6 +40,27 @@ EXTRA = ["Aesthetic", "Attractiveness presentation", "Instagram readiness", "Exp
 _LOCK = threading.Lock()
 _ACTIVE_THREADS: dict[str, threading.Thread] = {}
 _STOP_EVENTS: dict[str, threading.Event] = {}
+
+
+def is_stop_requested(run_dir: Path) -> bool:
+    """Return True if a pause has been requested for this run."""
+    key = str(run_dir.resolve())
+    with _LOCK:
+        ev = _STOP_EVENTS.get(key)
+        return bool(ev is not None and ev.is_set())
+
+
+def wait_for_stop(run_dir: Path, timeout: float = 3.0) -> bool:
+    """Wait briefly for a pausing worker thread to exit. Returns True if stopped."""
+    key = str(run_dir.resolve())
+    with _LOCK:
+        ev = _STOP_EVENTS.get(key)
+        t = _ACTIVE_THREADS.get(key)
+    if ev is not None:
+        ev.set()
+    if t is not None and t.is_alive():
+        t.join(timeout=max(0.1, timeout))
+    return not (t is not None and t.is_alive())
 
 
 def pause_project(run_dir: Path) -> bool:
@@ -51,8 +77,8 @@ def pause_project(run_dir: Path) -> bool:
         run_dir,
         "paused",
         cur.get("progress", 0.0),
-        "Paused by user",
-        "All completed chunks are saved. Switch model in the sidebar if you like, then click Resume.",
+        "Paused by user" if not active else "Pausing — waiting for current step to finish...",
+        "Completed chunks are saved. You can switch models, delete, or click Resume.",
     )
     return active
 
@@ -61,8 +87,47 @@ def internal_dir_of(run_dir: Path) -> Path:
     return run_dir / "_internal"
 
 
+_LOG_LOCK = threading.Lock()
+_LAST_LOG_MSG: dict[str, str] = {}
+
+
 def status_path_of(run_dir: Path) -> Path:
     return internal_dir_of(run_dir) / "status.json"
+
+
+def activity_log_path_of(run_dir: Path) -> Path:
+    return internal_dir_of(run_dir) / "activity.log"
+
+
+def read_activity_log(run_dir: Path, limit: int = 200) -> list[str]:
+    p = activity_log_path_of(run_dir)
+    if not p.exists():
+        return []
+    try:
+        lines = [ln for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        return lines[-max(1, limit):]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def append_activity_log(run_dir: Path, state: str, headline: str, detail: str = "", error: str = "") -> None:
+    msg_core = f"[{state.upper()}] {headline}"
+    if detail:
+        msg_core += f" | {detail}"
+    if error:
+        msg_core += f" | ERROR: {error}"
+    # Collapse per-second rate-limit countdown ticks into one log entry
+    dedup_key = re.sub(r"—\s*\d+s\s+left", "— waiting", msg_core)
+    key = str(run_dir.resolve())
+    with _LOG_LOCK:
+        if _LAST_LOG_MSG.get(key) == dedup_key:
+            return
+        _LAST_LOG_MSG[key] = dedup_key
+        p = activity_log_path_of(run_dir)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%H:%M:%S")
+        with p.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {msg_core}\n")
 
 
 def read_status(run_dir: Path) -> dict:
@@ -101,6 +166,7 @@ def write_status(
         ),
         encoding="utf-8",
     )
+    append_activity_log(run_dir, state, headline, detail=detail, error=error)
 
 
 def is_running(run_dir: Path) -> bool:
@@ -169,37 +235,39 @@ def _analyse_photo(client, img: Image.Image, custom: str, limiter: ai_pick.RateL
     small.thumbnail((1568, 1568))
     names = STYLES + EXTRA + (["Custom"] if custom else [])
     prompt = (
-        "You are a strict, honest fashion & Pinterest editorial photo director. Score THIS photo independently "
-        "as a cohesive whole — do NOT favor or rank ANY particular pose, angle, or genre above another "
-        "(straight-on, back-turned, side-profile, flashy, dark, humorous, manly, aesthetic, candid, or posed "
-        "are all equally valid, judged strictly on their own merits in their genre). "
+        "You are an AI aesthetic photo curator selecting Pinterest-worthy, Instagram-worthy, effortlessly cool "
+        "fashion/lifestyle frames — NOT a technical sharpness detector or headshot evaluator. "
+        "Do NOT rank a photo higher merely because it is brighter, sharper, centered, front-facing, or has a clean background. "
+        "A slightly underexposed, grainy, or moody/cinematic photo or candid side-profile with great atmosphere, "
+        "personality, and style can be FAR stronger than a sharp, well-lit, boring shot. "
         + build_prompt_preferences()
-        + "CALIBRATION (do NOT inflate scores): 85-100 rare standout; 72-84 strong postable; "
-        "55-71 decent/fixable with minor issues; 0-54 weak/unusable. "
-        "Evaluate strictly on: "
-        "(1) Facial features, grooming & expression (when visible) — jawline, beard/mustache, hair texture, "
-        "natural effortless expression. STRICTLY penalize and flag open/talking mouth, awkward mid-motion face, "
-        "goofy/unintentional expression, closed/half-closed eyes, or messy hair ruining the shot; "
-        "(2) Posture, hands & body language — balanced, intentional (penalize blurry/moving/awkward hands); "
-        "(3) Clothes & drape — how the outfit sits and reads; "
-        "(4) Background & composition — clean, supportive framing; "
-        "(5) Overall harmony — homogeneous image where nothing feels odd or out of place. "
-        "Do NOT give extra points to plain back/jacket-only shots. Never suggest changing the person's face or body shape. "
-        "SEPARATE visual quality from aesthetic preference: report technical_quality (0-100 for sharpness, lighting, exposure, focus) "
-        "separately from overall_score and style scores. "
-        "Also report confidence ('high', 'medium', or 'low') and uncertainty_reason ('' if high, otherwise short reason such as "
-        "'partially obscured face', 'dim lighting', or 'motion blur'). "
+        + "CALIBRATION (do NOT inflate scores): 85-100 rare Pinterest/editorial standout; 72-84 strong postable; "
+        "55-71 decent/strong alternative or fixable; 0-54 weak/unusable. "
+        "Evaluate holistically across: "
+        "(A) Visual appeal & vibe — immediately draws the eye, memorable moodboard quality; "
+        "(B) Pose aesthetics — effortless, relaxed, confident, stylish or unconventional body language & hands; "
+        "(C) Expression & personality — interesting, natural, candid mood (penalize awkward/open mouth, mid-motion grimace, accidental closed eyes); "
+        "(D) Composition — interesting framing, negative space, perspective, outfit silhouette, subject-background interaction; "
+        "(E) Lighting, color & mood — appealing shadows/highlights, tonal harmony, cinematic atmosphere; "
+        "(F) Technical quality — safeguard only for genuinely unusable flaws (severe blur ruining mood, distorted hands). "
+        "Never suggest changing the person's face or body shape. "
+        "Identify the single strongest aesthetic_category from: "
+        '["Pinterest lifestyle", "Cinematic night", "Moody editorial", "Candid", "Minimalist", '
+        '"Street-style fashion", "Vintage film", "Warm nostalgic", "Dramatic shadow", "Relaxed gentleman"]. '
+        "SEPARATE objective technical_quality (0-100) from aesthetic_appeal (0-100), overall_score, expression_score, posture_score, composition_score and style scores. "
+        "Personal user preferences must NOT distort objective technical_quality. "
+        "Also report confidence ('high', 'medium', or 'low') and uncertainty_reason ('' if high). "
         f"Score each of these 0-100: {', '.join(names)}. "
         + (f"'Custom' means how well it fits this style: {custom}. " if custom else "")
         + "Also provide: "
-        "- potential_score (0-100): the propagated score this photo could realistically reach if its "
-        "improvement_areas (crop, lighting, expression cleanup, background cleanup) were fixed via editing/AI; "
+        "- potential_score (0-100): score this photo could realistically reach if its improvement_areas were edited; "
         "- crop_suggestions: list of 2-3 flattering crop variant names from "
         '["Original (Full)", "4:5 Head-Safe Top", "4:5 Centered", "1:1 Portrait Square", "Upper-Body Tight"]; '
-        "- rejection_reasons: only for serious faults (blur, moving/blurred hands, accidental closed/mid-blink eyes, "
-        "open/talking mouth or goofy unintentional expression, bad framing, distorted hands/body); otherwise []. "
-        'Reply with only JSON: {"overall_score": 0, "technical_quality": 0, "potential_score": 0, '
-        '"confidence": "high", "uncertainty_reason": "", "scores": {}, "why": "", '
+        "- rejection_reasons: only for genuinely unusable faults (severe blur ruining the shot, accidental closed/mid-blink eyes, "
+        "open/talking mouth or goofy unintentional expression, distorted hands/body); otherwise []. "
+        'Reply with only JSON: {"overall_score": 0, "aesthetic_appeal": 0, "aesthetic_category": "", '
+        '"technical_quality": 0, "expression_score": 0, "posture_score": 0, "composition_score": 0, '
+        '"potential_score": 0, "confidence": "high", "uncertainty_reason": "", "scores": {}, "why": "", '
         '"strengths": [], "improvement_areas": [], "crop_suggestions": [], "recommended_styles": [], '
         '"rejection_reasons": [], "face_center": [0.5, 0.25]}.'
     )
@@ -245,37 +313,40 @@ def _analyse_photos_batch(
     sheet_bytes = ai_pick._make_sheet(tiles, per_row)
     names = STYLES + EXTRA + (["Custom"] if custom else [])
     prompt = (
-        "You are a strict, honest fashion & Pinterest editorial photo director. "
+        "You are an AI aesthetic photo curator selecting Pinterest-worthy, Instagram-worthy, effortlessly cool "
+        "fashion/lifestyle frames — NOT a technical sharpness detector or headshot evaluator. "
         "This contact sheet contains multiple photos numbered with yellow IDs (1, 2, ...). "
-        "Score EACH numbered photo INDEPENDENTLY as a cohesive whole — do NOT favor ANY particular pose, "
-        "angle, or genre above another (straight-on, back-turned, side-profile, flashy, dark, humorous, manly, "
-        "aesthetic, candid, or posed are all equally valid, judged strictly on their own merits in their genre). "
-        "CALIBRATION (do NOT inflate scores): 85-100 rare standout; 72-84 strong postable; "
-        "55-71 decent/fixable with minor issues; 0-54 weak/unusable. "
-        "Be STRICT — past feedback shows ~45% of borderline shots are rejected by the user, "
-        "so do NOT score filler, slightly blurry, awkward-expression, or mid-motion shots >= 72. "
-        "Evaluate strictly on: "
-        "(1) Facial features, grooming & expression (when visible) — jawline, beard/mustache, hair texture, "
-        "natural effortless expression. STRICTLY penalize and flag open/talking mouth, awkward mid-motion face, "
-        "goofy/unintentional expression, closed/half-closed eyes, or messy hair ruining the shot; "
-        "(2) Posture, hands & body language — balanced, intentional (penalize blurry/moving/awkward hands); "
-        "(3) Clothes & drape — how the outfit sits and reads; "
-        "(4) Background & composition — clean, supportive framing; "
-        "(5) Overall harmony — homogeneous image where nothing feels odd or out of place. "
-        "Do NOT give extra points to plain back/jacket-only shots. Never suggest changing the person's face or body shape. "
+        "Do NOT rank a photo higher merely because it is brighter, sharper, centered, front-facing, or has a clean background. "
+        "A slightly underexposed, grainy, or moody/cinematic photo or candid side-profile with great atmosphere, "
+        "personality, and style can be FAR stronger than a sharp, well-lit, boring shot. "
+        "CALIBRATION (do NOT inflate scores): 85-100 rare Pinterest/editorial standout; 72-84 strong postable; "
+        "55-71 decent/strong alternative or fixable; 0-54 weak/unusable. "
+        "Be STRICT — past feedback shows ~45% of borderline shots are rejected, so do NOT score filler or awkward shots >= 72. "
+        "Compare the photos against each other: which has the strongest vibe, personality, effortless composition, and moodboard appeal? "
+        "Evaluate holistically across: "
+        "(A) Visual appeal & vibe; (B) Pose & body language; (C) Expression & personality "
+        "(penalize awkward/open mouth, mid-motion grimace, accidental closed eyes); "
+        "(D) Composition, silhouette & perspective; (E) Lighting, color & mood (cinematic/dark lighting is a plus when tasteful); "
+        "(F) Technical quality as a safeguard only. "
+        "Identify each photo's strongest aesthetic_category from: "
+        '["Pinterest lifestyle", "Cinematic night", "Moody editorial", "Candid", "Minimalist", '
+        '"Street-style fashion", "Vintage film", "Warm nostalgic", "Dramatic shadow", "Relaxed gentleman"]. '
+        "Never suggest changing the person's face or body shape. "
         + build_prompt_preferences()
-        + "SEPARATE visual quality from aesthetic preference: report technical_quality (0-100) separately from overall_score and style scores. "
+        + "SEPARATE objective technical_quality (0-100) from aesthetic_appeal (0-100), overall_score, expression_score, posture_score, composition_score and style scores. "
+        "Personal user preferences must NOT distort objective technical_quality. "
         "Also report confidence ('high', 'medium', or 'low') and uncertainty_reason ('' if high). "
         f"Score each of these 0-100: {', '.join(names)}. "
         + (f"'Custom' means how well it fits this style: {custom}. " if custom else "")
         + "For each photo include: "
-        "potential_score (0-100: propagated score if improvement_areas were fixed via editing/AI), "
+        "potential_score (0-100: score if improvement_areas were edited), "
         'crop_suggestions (2-3 from ["Original (Full)", "4:5 Head-Safe Top", "4:5 Centered", "1:1 Portrait Square", "Upper-Body Tight"]), '
-        "and rejection_reasons (only for serious faults: blur, moving/blurred hands, closed eyes, open/talking mouth, "
-        "goofy expression, bad framing, distorted hands/body; else []). "
+        "and rejection_reasons (only for genuinely unusable faults: severe blur ruining the shot, closed eyes, open/talking mouth, "
+        "goofy expression, distorted hands/body; else []). "
         'Reply with ONLY a JSON list, one object per yellow ID: '
-        '[{"id": 1, "overall_score": 0, "technical_quality": 0, "potential_score": 0, '
-        '"confidence": "high", "uncertainty_reason": "", "scores": {}, "why": "", '
+        '[{"id": 1, "overall_score": 0, "aesthetic_appeal": 0, "aesthetic_category": "", '
+        '"technical_quality": 0, "expression_score": 0, "posture_score": 0, "composition_score": 0, '
+        '"potential_score": 0, "confidence": "high", "uncertainty_reason": "", "scores": {}, "why": "", '
         '"strengths": [], "improvement_areas": [], "crop_suggestions": [], "recommended_styles": [], '
         '"rejection_reasons": [], "face_center": [0.5, 0.25]}].'
     )
@@ -388,11 +459,13 @@ def _save_outputs_snapshot(run_dir: Path, custom: str, weights: dict[str, int], 
         if report is None:
             continue
         img = _load_image(jpg)
+        fp = photo_fingerprint(img)
         photos.append(
             {
                 "name": jpg.name,
                 "image": img,
-                "hash": _dhash(img),
+                "hash": fp["dhash"],
+                "fingerprint": fp,
                 "report": report,
                 "why": str(report.get("why") or reasons_map.get(ckey) or "").strip(),
             }
@@ -401,25 +474,57 @@ def _save_outputs_snapshot(run_dir: Path, custom: str, weights: dict[str, int], 
     total = sum(weights.values())
     for p in photos:
         r = p["report"]
+        ov = float(r.get("overall_score", 0) or 0)
+        aes = r.get("aesthetic_appeal")
+        aes_val = float(aes) if isinstance(aes, (int, float)) else ov
+        # Aesthetic appeal leads final ranking (65/35 blend with overall when present)
+        curated_base = (0.65 * aes_val + 0.35 * ov) if isinstance(aes, (int, float)) else ov
         p["match"] = (
             sum(r.get("scores", {}).get(s, 0) * w for s, w in weights.items()) / total
             if total
-            else float(r.get("overall_score", 0))
+            else curated_base
         )
 
-    kept = []
-    for p in sorted(photos, key=lambda x: x["match"], reverse=True):
+    # Stage 4: Separate hard-rejected / below-threshold vs qualifying, preserving strong alternatives
+    qualifying = []
+    rejected_or_low = []
+    alt_floor = max(0, threshold - 10)
+    alt_count = 0
+    low_count = 0
+
+    for p in photos:
         r = p["report"]
         why_ex = [str(w) for w in r.get("rejection_reasons", []) if str(w).strip()]
-        if float(r.get("overall_score", 0)) < threshold:
-            why_ex.append(f"Below quality threshold of {threshold}")
-        if not why_ex and any(sum(a != b for a, b in zip(p["hash"], k["hash"])) <= 38 for k in kept):
-            why_ex.append("Near-duplicate of a higher-ranked photo")
-        p["excluded"] = why_ex
+        ov = float(r.get("overall_score", 0) or 0)
+        if not why_ex and ov >= threshold:
+            p["status"] = "selected"
+            qualifying.append(p)
+        elif not why_ex and ov >= alt_floor:
+            p["status"] = "alternate"
+            p["excluded"] = [f"Strong alternative (score {ov:.0f}, below threshold {threshold})"]
+            p["rank"] = None
+            alt_count += 1
+            rejected_or_low.append(p)
+        else:
+            if ov < threshold:
+                why_ex.append(f"Below quality threshold of {threshold}")
+            p["status"] = "excluded"
+            p["excluded"] = why_ex
+            p["rank"] = None
+            low_count += 1
+            rejected_or_low.append(p)
+
+    # Quality-first, diversity-aware ranking across multi-signal fingerprints (dHash + composition + aspect)
+    kept, near_dups = diversity_rank(qualifying, score_key="match", sim_threshold=0.84, penalty_weight=12.0)
+    for rank_i, p in enumerate(kept, 1):
+        p["excluded"] = []
+        p["rank"] = rank_i
+        p["status"] = "selected"
+    for p in near_dups:
+        sim_pct = int(round(float(p.get("max_sim_to_selected", 0.0)) * 100))
+        p["excluded"] = [f"Near-duplicate of a higher-ranked photo ({sim_pct}% visual/composition match)"]
         p["rank"] = None
-        if not why_ex:
-            kept.append(p)
-            p["rank"] = len(kept)
+        p["status"] = "duplicate"
 
     ranked_dir = run_dir / "ranked"
     left_out_dir = idir / "left_out"
@@ -451,6 +556,7 @@ def _save_outputs_snapshot(run_dir: Path, custom: str, weights: dict[str, int], 
             "photo_id": p["name"],
             "final_rank": p["rank"],
             "going_further": not p["excluded"],
+            "selection_status": p.get("status", "selected" if not p["excluded"] else "excluded"),
             "overall_score": overall,
             "potential_score": potential,
             "why": p["why"],
@@ -459,12 +565,20 @@ def _save_outputs_snapshot(run_dir: Path, custom: str, weights: dict[str, int], 
             "strengths": list(r.get("strengths") or []),
             "improvement_areas": list(r.get("improvement_areas") or []),
         }
+        if p.get("max_sim_to_selected") is not None:
+            out["max_sim_to_selected"] = p["max_sim_to_selected"]
         if p["excluded"]:
             out["excluded_because"] = list(p["excluded"])
         return out
 
-    ordered = kept + [p for p in photos if p["excluded"]]
+    ordered = kept + near_dups + rejected_or_low
     (run_dir / "report.json").write_text(json.dumps([clean_entry(p) for p in ordered], indent=2), encoding="utf-8")
+    append_activity_log(
+        run_dir,
+        "running",
+        f"Selection snapshot: kept {len(kept)} ranked, {len(near_dups)} near-dup, {alt_count} strong alt, {low_count} excluded",
+        f"Quality-first diversity ranking (threshold {threshold})",
+    )
 
 
 def _discover_videos(run_dir: Path, extra_videos: list[str] | None = None) -> list[Path]:
@@ -834,7 +948,7 @@ def _run_job(
                     "running",
                     read_status(run_dir).get("progress", 0.05),
                     f"API error — auto-switching to {nxt}...",
-                    "Continuing from saved checkpoint.",
+                    f"Continuing from saved checkpoint. Last error: {last_err}",
                 )
                 continue
             write_status(
